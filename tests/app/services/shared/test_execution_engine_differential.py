@@ -25,7 +25,9 @@ from invokeai.app.invocations.loops import (
     StateSetInvocation,
 )
 from invokeai.app.invocations.math import AddInvocation
-from invokeai.app.invocations.primitives import BooleanInvocation, BooleanOutput
+from invokeai.app.invocations.primitives import BooleanInvocation, BooleanOutput, StringInvocation
+from invokeai.app.invocations.strings import StringReplaceInvocation
+from invokeai.app.invocations.workflow_return import WorkflowReturnGetInvocation
 from invokeai.app.services.shared import graph as graph_module
 from invokeai.app.services.shared import graph_if_runtime
 from invokeai.app.services.shared.execution_state_migration import (
@@ -4225,6 +4227,199 @@ def _source_values(state: GraphExecutionState, source_id: str) -> dict[tuple[int
         output = state.results[exec_id]
         values[state._get_iteration_path(exec_id)] = getattr(output, "collection", getattr(output, "value", None))
     return values
+
+
+@pytest.mark.parametrize(
+    ("condition", "expected_calls", "expected_output"), [(False, 0, "prompt"), (True, 1, "enhanced")]
+)
+def test_literal_if_does_not_run_unselected_text_llm_with_collect_and_wired_if(
+    condition: bool, expected_calls: int, expected_output: str
+) -> None:
+    nodes = [
+        CallSavedWorkflowInvocation(id="call_one", workflow_id="one"),
+        CallSavedWorkflowInvocation(id="call_two", workflow_id="two"),
+        StringInvocation(id="prompt", value="prompt"),
+        StringReplaceInvocation(id="text_llm", search_string="prompt", replace_string="enhanced"),
+        IfInvocation(id="literal_if", condition=condition),
+        CollectInvocation(id="collect"),
+        BooleanInvocation(id="condition", value=True),
+        IfInvocation(id="wired_if"),
+    ]
+    graph = Graph(
+        nodes={node.id: node for node in nodes},
+        edges=[
+            create_edge("prompt", "value", "text_llm", "string"),
+            create_edge("prompt", "value", "literal_if", "false_input"),
+            create_edge("text_llm", "value", "literal_if", "true_input"),
+            create_edge("literal_if", "value", "collect", "item"),
+            create_edge("condition", "value", "wired_if", "condition"),
+            create_edge("collect", "collection", "wired_if", "true_input"),
+        ],
+    )
+    graph.validate_self()
+
+    state = GraphExecutionState(graph=graph)
+    trace: list[str] = []
+    while (node := state.next()) is not None:
+        source_id = state.prepared_source_mapping[node.id]
+        trace.append(source_id)
+        if isinstance(state.graph.get_node(source_id), CallSavedWorkflowInvocation):
+            source_call = state.graph.get_node(source_id)
+            assert isinstance(source_call, CallSavedWorkflowInvocation)
+            frame = state.build_workflow_call_frame(node.id, source_call.workflow_id)
+            state.begin_waiting_on_workflow_call(frame)
+            child = state.create_child_workflow_execution_state(Graph(), frame)
+            state.attach_waiting_workflow_call_child_session(child)
+            state.end_waiting_on_workflow_call()
+            state.complete(node.id, node.invoke(Mock()))
+        else:
+            state.complete(node.id, node.invoke(Mock()))
+
+    assert not state.has_error(), state.errors
+    assert state.is_complete()
+    assert [entry.workflow_id for entry in state.workflow_call_history] == ["one", "two"]
+    assert all(entry.child_session_id for entry in state.workflow_call_history)
+    assert trace.count("text_llm") == expected_calls
+    assert _source_values(state, "collect") == {(): [expected_output]}
+    assert _source_values(state, "wired_if") == {(): [expected_output]}
+
+
+@pytest.mark.parametrize(
+    ("runtime_condition", "external_consumer", "expected_calls", "expected_prompt"),
+    [
+        (False, False, 0, ["base"]),
+        (False, True, 1, ["base"]),
+        (True, False, 1, ["base", "base extra"]),
+    ],
+)
+def test_shared_boolean_wired_ifs_skip_private_encoder_at_runtime(
+    runtime_condition: bool, external_consumer: bool, expected_calls: int, expected_prompt: list[str]
+) -> None:
+    graph = Graph()
+    nodes = [
+        BooleanInvocation(id="enhance", value=False),
+        CallSavedWorkflowInvocation(id="live_call", workflow_id="shared"),
+        StringInvocation(id="base", value="base"),
+        StringReplaceInvocation(id="base_processing", search_string="base", replace_string="base"),
+        CollectInvocation(id="base_collect"),
+        StringReplaceInvocation(id="extra_encoder", search_string="base", replace_string="base extra"),
+        CollectInvocation(id="extended_collect"),
+        IfInvocation(id="prompt_if"),
+        IfInvocation(id="mask_if"),
+    ]
+    for node in nodes:
+        graph.add_node(node)
+    if external_consumer:
+        graph.add_node(StringReplaceInvocation(id="encoder_observer", search_string="base", replace_string="seen"))
+    for edge in [
+        ("mask_if", "value", "base_processing", "string"),
+        ("base_processing", "value", "base_collect", "item"),
+        ("base_processing", "value", "extra_encoder", "string"),
+        ("base_collect", "collection", "extended_collect", "collection"),
+        ("extra_encoder", "value", "extended_collect", "item"),
+        ("enhance", "value", "prompt_if", "condition"),
+        ("extended_collect", "collection", "prompt_if", "true_input"),
+        ("base_collect", "collection", "prompt_if", "false_input"),
+        ("enhance", "value", "mask_if", "condition"),
+        ("base", "value", "mask_if", "true_input"),
+        ("base", "value", "mask_if", "false_input"),
+    ]:
+        graph.add_edge(create_edge(*edge))
+    if external_consumer:
+        graph.add_edge(create_edge("extra_encoder", "value", "encoder_observer", "string"))
+    graph.validate_self()
+    state = GraphExecutionState(graph=graph)
+    state.graph.get_node("enhance").value = runtime_condition
+
+    trace: list[str] = []
+    while (node := state.next()) is not None:
+        source_id = state.prepared_source_mapping[node.id]
+        trace.append(source_id)
+        if isinstance(state.graph.get_node(source_id), CallSavedWorkflowInvocation):
+            source_call = state.graph.get_node(source_id)
+            assert isinstance(source_call, CallSavedWorkflowInvocation)
+            frame = state.build_workflow_call_frame(node.id, source_call.workflow_id)
+            state.begin_waiting_on_workflow_call(frame)
+            child = state.create_child_workflow_execution_state(Graph(), frame)
+            state.attach_waiting_workflow_call_child_session(child)
+            state.end_waiting_on_workflow_call()
+            state.complete(node.id, node.invoke(Mock()))
+        else:
+            state.complete(node.id, node.invoke(Mock()))
+
+    assert not state.has_error(), state.errors
+    assert state.is_complete(), trace
+    assert trace.count("extra_encoder") == expected_calls
+    assert [entry.workflow_id for entry in state.workflow_call_history] == ["shared"]
+    assert trace.count("encoder_observer") == int(external_consumer)
+    assert _source_values(state, "prompt_if") == {(): expected_prompt}
+    assert _source_values(state, "mask_if") == {(): "base"}
+    assert trace.count("base_processing") == 1
+    assert trace.count("base") == 1
+
+
+@pytest.mark.parametrize("condition", [False, True], ids=["disabled", "enabled"])
+@pytest.mark.parametrize("wired_condition", [False, True], ids=["literal", "wired"])
+def test_lazy_if_keeps_branch_saved_workflow_call_eager(condition: bool, wired_condition: bool) -> None:
+    graph = Graph(
+        nodes={
+            node.id: node
+            for node in [
+                BooleanInvocation(id="gate", value=condition),
+                CallSavedWorkflowInvocation(id="child", workflow_id="saved"),
+                IfInvocation(id="second_if"),
+                IfInvocation(id="main_if", condition=condition),
+            ]
+        },
+        edges=[
+            create_edge("gate", "value", "second_if", "condition"),
+            create_edge("child", "values", "main_if", "true_input"),
+        ],
+    )
+    if wired_condition:
+        graph.add_edge(create_edge("gate", "value", "main_if", "condition"))
+    graph.validate_self()
+    state = GraphExecutionState(graph=graph)
+    trace: list[str] = []
+    while (node := state.next()) is not None:
+        source_id = state.prepared_source_mapping[node.id]
+        trace.append(source_id)
+        if isinstance(state.graph.get_node(source_id), CallSavedWorkflowInvocation):
+            frame = state.build_workflow_call_frame(node.id, "saved")
+            state.begin_waiting_on_workflow_call(frame)
+            child = state.create_child_workflow_execution_state(Graph(), frame)
+            state.attach_waiting_workflow_call_child_session(child)
+            state.end_waiting_on_workflow_call()
+        state.complete(node.id, node.invoke(Mock()))
+
+    assert not state.has_error(), state.errors
+    assert state.is_complete(), trace
+    assert trace.count("child") == 1
+    assert trace.count("main_if") == 1
+
+
+def test_literal_if_keeps_discarded_saved_call_and_input_but_skips_getter() -> None:
+    graph = _graph_from(
+        [
+            StringInvocation(id="argument", value="child input"),
+            CallSavedWorkflowInvocation(id="child", workflow_id="saved"),
+            WorkflowReturnGetInvocation(id="getter", key="unused"),
+            IfInvocation(id="choice", condition=False, false_input="fallback"),
+            AnyTypeTestInvocation(id="sink"),
+        ],
+        [
+            ("argument", "value", "child", "saved_workflow_input::prompt::value"),
+            ("child", "values", "getter", "values"),
+            ("getter", "value", "choice", "true_input"),
+            ("choice", "value", "sink", "value"),
+        ],
+    )
+    trace, state = _run(GraphExecutionState(graph=graph))
+
+    assert state.is_complete()
+    assert trace.count("argument") == trace.count("child") == 1
+    assert "getter" not in trace
+    assert _source_values(state, "sink") == {(): "fallback"}
 
 
 @pytest.mark.parametrize("computed_condition", [False, True], ids=["literal", "computed"])

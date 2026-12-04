@@ -236,15 +236,28 @@ valid. A loaded terminal legacy state may retain its empty in-memory ledger for 
 
 `IfInvocation` now declares the same seam for branch activation: it emits one frame-scoped activation token for the
 selected branch, and the graph state validates and persists it after invocation. Fresh ordinary-node `If` graphs are
-eager by default: both branch paths may be admitted and evaluated after the condition gate resolves, while the pending
-`If` attaches and hydrates only the selected branch input. Outside the exact single-axis exception below, an ordinary
-`If` runs only its selected private branch when no connected If-to-If path affects an `If` condition or selected branch
-input, no `For`, `ForReturn`, or saved-workflow call exists anywhere in the graph, and no `Iterate`/`Collect` lies
-upstream or downstream in its control-flow context. Disconnected `Iterate`/`Collect` subgraphs do not force eager
-execution.
-A nested `If` and its private producers are pruned when they are reachable only through a discarded literal branch;
-shared inputs, fan-out, and connected control-flow paths remain live. Pruning also applies to the six-node, seven-edge
-single-axis `Iterate`/`If`/`Collect` graph.
+eager by default. Both branch paths may be admitted and evaluated after the condition gate resolves, while the pending
+`If` attaches and hydrates only the selected branch input.
+
+The flat `If` rule runs only the selected private branch when no connected If-to-If path affects an `If` condition
+or selected branch input, the graph contains no `For`, `ForReturn`, or saved-workflow call, and no `Iterate` or
+`Collect` lies upstream or downstream of the `If`. Disconnected `Iterate` and `Collect` subgraphs do not force eager
+execution under this rule.
+
+On the compatibility path, a literal-condition `If` can also retire private unselected work when its weakly connected
+component contains no `For`, `ForReturn`, or `Iterate` and neither branch input is wired directly from another `If`.
+Branch pruning preserves saved-workflow calls and their prerequisites for their side effects. Private return getters can
+still be skipped. Saved-workflow calls and downstream `Collect` or `If` nodes are allowed. In eligible lazy cases, a nested `If` and its
+private producers can be pruned when they are reachable only through a discarded literal branch. Shared inputs,
+fan-out, and connected control-flow paths remain live.
+
+A wired-condition `If` has a separate compatibility case when the same inputless Boolean directly drives at least two
+`If.condition` ports, the `If` is outside loop-sensitive components, and neither branch input is wired directly from
+another `If`. The resolved condition gates private work only; shared inputs and producers with another live consumer
+remain active. Saved-workflow calls remain eager to preserve their side effects; branch-private return getters can still
+wait for the condition.
+
+Pruning also applies to the six-node, seven-edge single-axis `Iterate`/`If`/`Collect` graph.
 One inputless collection producer feeds one `Iterate`; its `item` directly feeds `If.condition` and one producer
 for each branch; each branch producer consumes that same item and outputs only to its corresponding branch input;
 and `If.value` is the sole input to a terminal `Collect.item`. No extra nodes or edges are admitted. The generic and

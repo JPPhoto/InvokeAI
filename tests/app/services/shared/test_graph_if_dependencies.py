@@ -344,6 +344,29 @@ def test_branch_cache_uses_graph_facade_nx_seam(monkeypatch: pytest.MonkeyPatch)
     assert calls == [("topological_sort", ""), ("ancestors", "true_branch")]
 
 
+def test_compatibility_literal_if_keeps_connected_if_branch_eager() -> None:
+    graph = Graph()
+    graph.add_node(BooleanInvocation(id="first_condition", value=True))
+    graph.add_node(AddInvocation(id="first_true", a=1, b=1))
+    graph.add_node(AddInvocation(id="first_false", a=2, b=2))
+    graph.add_node(IfInvocation(id="first_if"))
+    graph.add_node(AddInvocation(id="first_sink", a=3, b=4))
+    graph.add_node(AddInvocation(id="second_true", a=5, b=6))
+    graph.add_node(IfInvocation(id="second_if", condition=True))
+    graph.add_node(CallSavedWorkflowInvocation(id="call", workflow_id="saved"))
+    graph.add_edge(_edge("first_condition", "value", "first_if", "condition"))
+    graph.add_edge(_edge("first_true", "value", "first_if", "true_input"))
+    graph.add_edge(_edge("first_false", "value", "first_if", "false_input"))
+    graph.add_edge(_edge("first_if", "value", "first_sink", "a"))
+    graph.add_edge(_edge("first_if", "value", "second_if", "false_input"))
+    graph.add_edge(_edge("second_true", "value", "second_if", "true_input"))
+
+    state = GraphExecutionState(graph=graph)
+
+    assert not state._can_use_fresh_flat_if_activation()
+    assert not state._is_fresh_lazy_if_candidate("second_if")
+
+
 def test_branch_dependency_cache_is_frame_local_and_graph_edits_invalidate() -> None:
     state = GraphExecutionState(graph=_flat_if_graph())
     first = state._get_source_activation_dependencies("true_branch", (1,))

@@ -1,5 +1,6 @@
 from typing import TYPE_CHECKING, Optional
 
+from invokeai.app.invocations.call_saved_workflow import CallSavedWorkflowInvocation
 from invokeai.app.invocations.logic import IfInvocation
 from invokeai.app.services.shared.execution_engine.scheduler import ActivationDependency
 from invokeai.app.services.shared.graph_validation import ForInvocation, IterateInvocation, nx
@@ -42,6 +43,14 @@ class _IfActivationController:
             for iterator_id in self._state._runtime()._iterator_ancestry.get_frame_iterators(if_node_id):
                 branch_sources.discard(iterator_id)
                 branch_sources.difference_update(nx.ancestors(source_graph, iterator_id))
+        saved_calls = {
+            node_id
+            for node_id in branch_sources
+            if isinstance(self._state.graph.nodes.get(node_id), CallSavedWorkflowInvocation)
+        }
+        if saved_calls and self._state._is_fresh_lazy_if_candidate(if_node_id):
+            # Saved-workflow calls keep their eager side effects; only their return getters are branch-private.
+            branch_sources.difference_update(saved_calls)
         # A For's loop body feeds its ForReturn, which reaches the For only through the loop linkage. The body belongs
         # to the branch whenever its For does, and leaves it with the For. Fors are visited outermost first, so a gated
         # For brings in a For nested in its body together with that body. Two Fors stay ungated. One whose final

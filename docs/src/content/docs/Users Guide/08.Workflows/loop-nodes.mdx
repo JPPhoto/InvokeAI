@@ -242,7 +242,14 @@ This has a few consequences:
 - Unselected paths can perform work or side effects, such as saving a file or calling a provider, before execution
   ends.
 
-Outside the exact single-axis exception below, an `If` can skip the unselected branch when both branch paths are
+An `If` with no wire connected to `condition` can skip private work on the unselected branch when its connected part
+of the graph has no `Iterate` or `For` loop and neither branch input is wired directly from another `If`. For example,
+a prompt processor wired only to `true_input` can stay idle when the condition is set to `False`, even if the `If` output
+feeds a `Collect` or another `If` and the workflow calls saved workflows. Shared inputs and nodes that feed outside
+consumers still run when those consumers need them. A saved-workflow call and its inputs still run for their side effects,
+even when the only consumer of the return value is on the discarded branch. Its private return getter can be skipped.
+
+Outside the exact single-axis exception below, an `If` can also skip the unselected branch when both branch paths are
 private, no connected If-to-If path affects an `If` condition or selected branch input, no `For`, `ForReturn`, or
 saved-workflow node exists anywhere in the graph, and no `Iterate`/`Collect` lies upstream or downstream in its
 control-flow context. Disconnected `Iterate`/`Collect` subgraphs do not by themselves make an `If` eager. A nested
@@ -254,6 +261,12 @@ collection source feeds one `Iterate`; its `item` directly feeds `If.condition` 
 consumes that same item and feeds only its corresponding branch input; and `If.value` is the sole input to a terminal
 `Collect.item`. Extra nodes or edges make the `If` eager. Errors or cancellation can also stop a workflow early, so eager
 execution does not guarantee that every node completes.
+
+On compatibility paths, a wired-condition `If` can also skip private branch work when the same inputless Boolean
+directly drives at least two `If.condition` ports, the `If` is outside loop-sensitive components, and neither branch
+input comes directly from another `If`. Shared inputs and nodes needed by another consumer still run; private work
+waits for the condition before running. Saved-workflow calls keep their eager side effects, while private return
+getters can wait for the condition.
 
 ## Collection Type Checks
 

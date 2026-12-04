@@ -9,18 +9,18 @@ iterator patterns, tracks readiness via indegree (the number of incoming edges t
 executes nodes from class-grouped ready queues. In normal execution, runtime expansion happens in a separate execution
 graph instead of mutating the source graph. Fresh `If` graphs are eager by default: both branch paths are admitted and
 evaluated after the condition gate resolves, while the pending `If` attaches and hydrates only the selected branch
-edge/value. An ordinary `If` runs only its selected private branch when no connected If-to-If path affects an `If`
-condition or selected branch input, no `For`, `ForReturn`, or saved-workflow call exists anywhere in the graph, and no
-`Iterate`/`Collect` lies upstream or downstream in its control-flow context. Disconnected `Iterate`/`Collect` subgraphs
-do not by themselves make an `If` eager. A nested `If`
-and its private producers are also pruned when they are reachable only through a discarded literal branch; shared
-inputs, fan-out, and connected control-flow paths remain live. The other lazy
-case is the exact connected single-axis `Iterate -> If -> Collect` topology of six nodes and seven edges. In that
-mixed shape, one inputless
+edge/value. Existing flat-If cases lazily admit private branch work when no connected If-to-If path affects a condition
+or selected branch input, no `For`, `ForReturn`, or saved-workflow call exists in the graph, and no `Iterate`/`Collect`
+is in the If's control-flow context; disconnected loop/collection subgraphs do not disable that case. On the
+compatibility path, an additional literal-If case applies when its weakly connected component has no `For`,
+`ForReturn`, or `Iterate`, and no direct branch input comes from another `If`. A wired-condition compatibility case
+also applies when an inputless Boolean directly drives at least two `If.condition` ports, the `If` is outside a
+loop-sensitive component, and no direct branch input comes from another `If`. The exact connected single-axis
+`Iterate -> If -> Collect` topology of six nodes and seven edges remains a separate lazy case. In that mixed shape, one inputless
 collection producer feeds `Iterate`; `Iterate.item` feeds `If.condition` and one direct producer for each branch; each
 branch producer consumes that same item and outputs only to its corresponding `If` branch; and `If.value` is the sole
 input to a terminal `Collect.item`. No other nodes or edges are admitted.
-Nested, branch fan-out, loop, saved-workflow, and other valid shapes keep eager branch behavior; frame/control-flow
+Nested, branch fan-out, loop, and other valid shapes keep eager branch behavior; frame/control-flow
 combinations rejected by validation still fail before invocation. Legacy snapshots retain their generic compatibility
 projection and skipped-state metadata. Both scheduler adapters consume frame-local activation dependencies without
 pruning execution edges or calling a type-specific branch scheduler. `executed_history` records source-level completion
@@ -404,8 +404,8 @@ labels remain explicit. With `V` source nodes, `E` edges, `I` If owners and mach
 use `O(VI/w)` words and analysis takes `O((V+E)I/w)` word operations; a nested chain with `I = Θ(V)` is therefore
 quadratic in graph size. The materializer's prepared-context path/axis prefix index has worst-case `O(P D_path D_axes)`
 work and entries for `P` prepared contexts, path depth `D_path` and axis depth `D_axes`; its near-linear frame-count
-scaling holds at fixed depths. Fresh `If` execution is eager except for the two
-private-branch candidates described above. Loop and saved-workflow graphs outside the exact connected per-item
+scaling holds at fixed depths. Fresh `If` execution is eager except for the bounded private-branch candidates
+described above. Loop and saved-workflow graphs outside the exact connected per-item
 `Iterate`/`If`/`Collect` candidate use the compatibility scheduler and `_IfActivationController`; legacy snapshots
 retain their generic compatibility projection and skipped-state metadata. The controller remains the fallback runtime
 dependency owner, and the schedulers do not call a legacy compiler. `_GenericGraphSchedulerAdapter` consumes these
@@ -799,18 +799,27 @@ Run `C` -> `D:0` -> enqueue `D`. Run `D` -> done.
 
 ### 4.7 Lazy `If` semantics
 
-`IfInvocation` is eager by default and acts as a lazy branch boundary only for two bounded candidates.
+`IfInvocation` is eager by default. Lazy admission applies only to the candidates described here.
 
 - The `condition` input must resolve first.
 - By default, once the frame-local condition gate resolves, both branch paths are admitted and evaluated; the pending
   `If` attaches and hydrates only the selected branch edge/value. Shared ancestors run once and remain shared.
-- Lazy execution applies to an ordinary `If` with private branch paths, no connected If-to-If path affecting an `If`
-  condition or selected branch input, no `For`, `ForReturn`, or saved-workflow call anywhere in the graph, and no
-  `Iterate`/`Collect` upstream or downstream in its control-flow context, or to the exact six-node, seven-edge
-  single-axis shape described above. Disconnected `Iterate`/`Collect` subgraphs do not disable pruning. A nested `If`
-  and private work reachable only through a discarded literal branch are pruned; an external consumer, shared input,
-  or fan-out keeps the affected work live.
-  An external consumer of a branch-private producer makes the whole `If` eager.
+- On the compatibility path, a fresh literal `If` adds a lazy candidate when its weakly connected component has no
+  `For`, `ForReturn`, or `Iterate`, and neither branch input is sourced by another `If`. This allows downstream
+  `Collect`/`If` consumers and saved-workflow calls elsewhere in the graph. Calls inside a discarded branch also
+  execute with their inputs to preserve side effects. Their private return getters can be pruned. If this added case does not apply, existing
+  candidate checks still decide eligibility. Only private unselected work is retired; shared ancestors and work with
+  another live consumer remain active.
+- On the compatibility path, a wired-condition `If` also adds a lazy candidate when an inputless Boolean directly
+  drives at least two `If.condition` ports, the `If` is outside loop-sensitive components, and neither branch input
+  is sourced directly by another `If`. Shared ancestors and nodes with another live consumer remain active, while
+  private work is retired only after the frame-local gate resolves. Saved-workflow calls remain eager to preserve their
+  side effects; private return getters can remain gated.
+- Wired conditions retain the bounded lazy candidates: an ordinary `If` with private branch paths, no connected
+  If-to-If path affecting an `If` condition or selected branch input, no `For`, `ForReturn`, or saved-workflow call
+  anywhere in the graph, and no `Iterate`/`Collect` upstream or downstream in its control-flow context, or the exact
+  six-node, seven-edge single-axis shape described above. Disconnected `Iterate`/`Collect` subgraphs do not disable
+  pruning. An external consumer of a branch-private producer makes that work live.
 - Legacy snapshots keep their recorded selected-only and skipped-node projection. Fresh eager execution does not create
   skipped nodes. Both scheduler adapters use append-only execution edges; no type-specific branch scheduler performs
   pruning or skip propagation.

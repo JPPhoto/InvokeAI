@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Any, Optional
 from invokeai.app.invocations.call_saved_workflow import CallSavedWorkflowInvocation
 from invokeai.app.invocations.logic import IfInvocation
 from invokeai.app.invocations.loops import ForInvocation, ForReturnInvocation
+from invokeai.app.invocations.primitives import BooleanInvocation
 from invokeai.app.services.shared.execution_engine.scheduler import ActivationDependency
 from invokeai.app.services.shared.graph_validation import (
     COLLECTION_FIELD,
@@ -35,6 +36,7 @@ class _IfGraphAnalysis:
     activation_owner_order: Optional[tuple[tuple[str, str], ...]] = None
     activation_owner_masks_by_source: Optional[dict[str, int]] = None
     connected_if_ids: Optional[frozenset[str]] = None
+    loop_sensitive_component_node_ids: Optional[frozenset[str]] = None
     fresh_if_branch_sources_by_key: Optional[dict[tuple[str, str], frozenset[str]]] = None
     literal_outer_dependencies_by_source: Optional[dict[str, tuple[tuple[str, str], ...]]] = None
     lazy_if_candidates_resolved: bool = False
@@ -141,6 +143,21 @@ def _get_connected_if_ids(analysis: _IfGraphAnalysis) -> frozenset[str]:
     connected.update(connected_targets)
     analysis.connected_if_ids = frozenset(connected)
     return analysis.connected_if_ids
+
+
+def _get_loop_sensitive_component_node_ids(analysis: _IfGraphAnalysis) -> frozenset[str]:
+    """Return nodes in weak components containing a loop or loop return."""
+    if analysis.loop_sensitive_component_node_ids is None:
+        analysis.loop_sensitive_component_node_ids = frozenset(
+            node_id
+            for component in nx.weakly_connected_components(analysis.source_graph)
+            if any(
+                isinstance(analysis.nodes_by_id[node_id], (ForInvocation, ForReturnInvocation, IterateInvocation))
+                for node_id in component
+            )
+            for node_id in component
+        )
+    return analysis.loop_sensitive_component_node_ids
 
 
 def _get_if_ancestors(analysis: _IfGraphAnalysis, node_id: str) -> frozenset[str]:
@@ -609,6 +626,36 @@ def _compute_fresh_lazy_if_candidate(state: "GraphExecutionState", if_node_id: s
     condition_edges = [
         edge for edge in analysis.input_edges.get(if_node_id, ()) if edge.destination.field == "condition"
     ]
+    can_use_fresh_flat = state._can_use_fresh_flat_if_activation()
+    order = _get_cached_if_topological_order(analysis) if not can_use_fresh_flat else None
+    compatibility_candidate = (
+        order is not None
+        and if_node_id not in _get_loop_sensitive_component_node_ids(analysis)
+        and not any(
+            isinstance(analysis.nodes_by_id[edge.source.node_id], IfInvocation)
+            for edge in analysis.input_edges.get(if_node_id, ())
+            if edge.destination.field in {"true_input", "false_input"}
+        )
+    )
+    if condition_edges and not can_use_fresh_flat:
+        condition_source = analysis.nodes_by_id[condition_edges[0].source.node_id]
+        if (
+            isinstance(condition_source, BooleanInvocation)
+            and not analysis.input_edges.get(condition_source.id)
+            and any(
+                edge.destination.node_id != if_node_id
+                and edge.destination.field == "condition"
+                and isinstance(analysis.nodes_by_id[edge.destination.node_id], IfInvocation)
+                for edge in analysis.output_edges.get(condition_source.id, ())
+            )
+            and compatibility_candidate
+        ):
+            analysis.lazy_if_candidates[if_node_id] = True
+            return True
+    if not condition_edges and not can_use_fresh_flat:
+        if compatibility_candidate:
+            analysis.lazy_if_candidates[if_node_id] = True
+            return True
     if condition_edges and _can_use_fresh_mixed_if_iterate_collect(state):
         analysis.lazy_if_candidates[if_node_id] = True
         return True
@@ -622,7 +669,8 @@ def _compute_fresh_lazy_if_candidate(state: "GraphExecutionState", if_node_id: s
             analysis.lazy_if_candidates[if_node_id] = False
             return False
 
-    order = _get_cached_if_topological_order(analysis)
+    if order is None:
+        order = _get_cached_if_topological_order(analysis)
     if order is None:
         analysis.lazy_if_candidates[if_node_id] = False
         return False
