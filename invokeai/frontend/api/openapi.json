@@ -190,7 +190,7 @@
       "post": {
         "tags": ["authentication"],
         "summary": "Setup Admin",
-        "description": "Set up initial administrator account.\n\nThis endpoint can only be called once, when no admin user exists. It creates\nthe first admin user for the system.\n\nArgs:\n    request: Admin account details (email, display_name, password)\n\nReturns:\n    SetupResponse containing the created admin user\n\nRaises:\n    HTTPException: 400 if admin already exists or password is weak\n    HTTPException: 403 if multiuser mode is disabled",
+        "description": "Set up initial administrator account.\n\nThis endpoint can only be called once, when no admin user exists. It creates\nthe first admin user for the system, who receives the work made in single-user mode.\n\nArgs:\n    request: Admin account details (email, display_name, password)\n\nReturns:\n    SetupResponse containing the created admin user\n\nRaises:\n    HTTPException: 400 if admin already exists or password is weak\n    HTTPException: 403 if multiuser mode is disabled",
         "operationId": "setup_admin_api_v1_auth_setup_post",
         "requestBody": {
           "content": {
@@ -225,6 +225,56 @@
             }
           }
         }
+      }
+    },
+    "/api/v1/auth/single-user-work": {
+      "get": {
+        "tags": ["authentication"],
+        "summary": "Get Single User Work",
+        "description": "What a transfer would move to the calling administrator from the internal `system` account, by kind. Requires\nadmin privileges.",
+        "operationId": "get_single_user_work_api_v1_auth_single_user_work_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SingleUserWork"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/auth/single-user-work/transfer": {
+      "post": {
+        "tags": ["authentication"],
+        "summary": "Transfer Single User Work",
+        "description": "Move the work of single-user mode from the internal `system` account to the calling administrator; what moved,\nand what stayed with `system` because the administrator already uses its key (a wildcard name, say).\n\nNothing moves while a job of `system`'s is running (409): it reads and saves as its owner. Saved interface state\nstays with `system`. Before switching back to single-user mode, `invoke-usermod --email <email>\n--return-to-single-user` returns an account's work to `system`. Repeating it moves only what `system` received\nsince. Requires admin privileges.",
+        "operationId": "transfer_single_user_work_api_v1_auth_single_user_work_transfer_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SingleUserWorkTransfer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
       }
     },
     "/api/v1/auth/generate-password": {
@@ -7114,6 +7164,25 @@
               "title": "Crop Visible"
             },
             "description": "Whether to crop the image"
+          },
+          {
+            "name": "created_at",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "When the media was created, an ISO 8601 timestamp (a time without a zone is UTC); it sorts the gallery. Defaults to now. A time in the future is clamped to now, so an upload cannot pin itself above newer media. Times before 1970 are refused, and so is a time on an intermediate upload.",
+              "title": "Created At"
+            },
+            "description": "When the media was created, an ISO 8601 timestamp (a time without a zone is UTC); it sorts the gallery. Defaults to now. A time in the future is clamped to now, so an upload cannot pin itself above newer media. Times before 1970 are refused, and so is a time on an intermediate upload."
           }
         ],
         "requestBody": {
@@ -8075,7 +8144,7 @@
       "post": {
         "tags": ["images"],
         "summary": "Copy Images To Board",
-        "description": "Copies images, optionally onto a board, and returns the new names.\n\nEach copy is a genuinely new image with its own name, because `board_images` keys on\n`image_name` \u2014 one image can sit on exactly one board, so sharing a name between two boards is\nnot representable. Duplicating a project needs that: its copy must own its media outright.\n\nThe pixels never leave the server, and never leave the disk either: `images.copy` clones the\nrecord and copies the file byte for byte, so the embedded metadata, workflow and graph travel\nwithout being parsed and rewritten. Category and origin travel; the originating session and\nnode do not. Starring is not copied \u2014 callers that want it use `POST /images/star`, the same\npath an import uses.\n\nPer-image failures are reported rather than raised, so one unreadable source cannot cost the\ncaller the whole batch.\n\nA sync `def`, so FastAPI runs the batch on its threadpool: file copies are blocking, and a\nboard's worth of them on the event loop would stall every other request for the duration.\n\nRead access is enough to copy, which means an image on a board shared with you can be copied\ninto something you own, and the copy outlives the share. That is deliberate \u2014 it is what makes\na shared board usable as a source \u2014 but it is a real widening of what \"read-only\" means, so it\nis stated rather than left to be discovered.",
+        "description": "Copies images, optionally onto a board, and returns the new names.\n\nEach copy is a genuinely new image with its own name, because `board_images` keys on\n`image_name` \u2014 one image can sit on exactly one board, so sharing a name between two boards is\nnot representable. Duplicating a project needs that: its copy must own its media outright.\n\nThe pixels never leave the server, and never leave the disk either: `images.copy` clones the\nrecord and copies the file byte for byte, so the embedded metadata, workflow and graph travel\nwithout being parsed and rewritten. Category, origin and creation time travel; the originating session and\nnode do not. Starring is not copied \u2014 callers that want it use `POST /images/star`, the same\npath an import uses.\n\nPer-image failures are reported rather than raised, so one unreadable source cannot cost the\ncaller the whole batch.\n\nA sync `def`, so FastAPI runs the batch on its threadpool: file copies are blocking, and a\nboard's worth of them on the event loop would stall every other request for the duration.\n\nRead access is enough to copy, which means an image on a board shared with you can be copied\ninto something you own, and the copy outlives the share. That is deliberate \u2014 it is what makes\na shared board usable as a source \u2014 but it is a real widening of what \"read-only\" means, so it\nis stated rather than left to be discovered.",
         "operationId": "copy_images_to_board",
         "requestBody": {
           "content": {
@@ -9818,6 +9887,25 @@
               "title": "Project Id"
             },
             "description": "The caller's project this upload originates in, if any; recorded for intermediates cleanup"
+          },
+          {
+            "name": "created_at",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "When the media was created, an ISO 8601 timestamp (a time without a zone is UTC); it sorts the gallery. Defaults to now. A time in the future is clamped to now, so an upload cannot pin itself above newer media. Times before 1970 are refused, and so is a time on an intermediate upload.",
+              "title": "Created At"
+            },
+            "description": "When the media was created, an ISO 8601 timestamp (a time without a zone is UTC); it sorts the gallery. Defaults to now. A time in the future is clamped to now, so an upload cannot pin itself above newer media. Times before 1970 are refused, and so is a time on an intermediate upload."
           }
         ],
         "responses": {
@@ -106487,6 +106575,19 @@
             "type": "boolean",
             "title": "Starred",
             "description": "Whether the item is starred"
+          },
+          "created_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created At",
+            "description": "When the item was created, in UTC; it orders the gallery. Absent when the stored time is unreadable"
           }
         },
         "type": "object",
@@ -118228,7 +118329,7 @@
           "has_single_user_work": {
             "type": "boolean",
             "title": "Has Single User Work",
-            "description": "Whether work made in single-user mode exists that new accounts will not see; only during setup",
+            "description": "Whether work made in single-user mode exists, which the administrator created at setup receives; only during setup",
             "default": false
           }
         },
@@ -118459,6 +118560,114 @@
         ],
         "title": "SigLIP_Diffusers_Config",
         "description": "Model config for SigLIP."
+      },
+      "SingleUserWork": {
+        "properties": {
+          "projects": {
+            "type": "integer",
+            "title": "Projects",
+            "description": "Projects",
+            "default": 0
+          },
+          "project_workspaces": {
+            "type": "integer",
+            "title": "Project Workspaces",
+            "description": "Workspaces in projects",
+            "default": 0
+          },
+          "boards": {
+            "type": "integer",
+            "title": "Boards",
+            "description": "Boards",
+            "default": 0
+          },
+          "images": {
+            "type": "integer",
+            "title": "Images",
+            "description": "Images",
+            "default": 0
+          },
+          "videos": {
+            "type": "integer",
+            "title": "Videos",
+            "description": "Videos",
+            "default": 0
+          },
+          "workflows": {
+            "type": "integer",
+            "title": "Workflows",
+            "description": "Library workflows (not the bundled ones)",
+            "default": 0
+          },
+          "style_presets": {
+            "type": "integer",
+            "title": "Style Presets",
+            "description": "Prompt templates (not the bundled ones)",
+            "default": 0
+          },
+          "system_prompts": {
+            "type": "integer",
+            "title": "System Prompts",
+            "description": "System prompts (not the bundled ones)",
+            "default": 0
+          },
+          "wildcards": {
+            "type": "integer",
+            "title": "Wildcards",
+            "description": "Wildcards",
+            "default": 0
+          },
+          "fonts": {
+            "type": "integer",
+            "title": "Fonts",
+            "description": "Private uploaded fonts",
+            "default": 0
+          },
+          "queue_items": {
+            "type": "integer",
+            "title": "Queue Items",
+            "description": "Queue items that are not running",
+            "default": 0
+          }
+        },
+        "type": "object",
+        "title": "SingleUserWork",
+        "description": "Work the internal `system` account owns from single-user mode, by kind: what a transfer to an administrator\nwould move, or moved."
+      },
+      "SingleUserWorkConflicts": {
+        "properties": {
+          "wildcards": {
+            "type": "integer",
+            "title": "Wildcards",
+            "description": "Wildcards whose name the administrator already uses",
+            "default": 0
+          },
+          "fonts": {
+            "type": "integer",
+            "title": "Fonts",
+            "description": "Private fonts the administrator already has, by content",
+            "default": 0
+          }
+        },
+        "type": "object",
+        "title": "SingleUserWorkConflicts",
+        "description": "Rows a transfer left with the `system` account because the administrator already uses their key."
+      },
+      "SingleUserWorkTransfer": {
+        "properties": {
+          "moved": {
+            "$ref": "#/components/schemas/SingleUserWork",
+            "description": "What moved to the administrator"
+          },
+          "skipped": {
+            "$ref": "#/components/schemas/SingleUserWorkConflicts",
+            "description": "What stayed with `system` because of a conflict"
+          }
+        },
+        "type": "object",
+        "required": ["moved", "skipped"],
+        "title": "SingleUserWorkTransfer",
+        "description": "What a transfer of single-user work moved, and what it left with `system` because of a conflict."
       },
       "SpandrelImageToImageAutoscaleInvocation": {
         "category": "upscale",
