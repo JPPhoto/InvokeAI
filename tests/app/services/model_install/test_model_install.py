@@ -268,6 +268,9 @@ def test_z_image_probe_recovers_weight_storage_and_legacy_switch(
 
     from invokeai.backend.model_manager.configs.default_settings import MainModelDefaultSettings, resolve_weight_storage
 
+    assert isinstance(mm2_installer, ModelInstallService)
+    assert mm2_installer._wait_for_restore_complete(timeout=10)
+
     checkpoint = tmp_path / "z_image.safetensors"
     save_file({"cap_embedder.0.weight": torch.ones(1, dtype=torch.float8_e4m3fn)}, str(checkpoint))
     settings = MainModelDefaultSettings(
