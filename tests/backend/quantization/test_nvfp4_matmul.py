@@ -1298,6 +1298,12 @@ def test_fused_cache_failure_restarts_with_fresh_operands_from_row_zero(native_r
             packed_rows.append(("eager", rows.clone()))
         return real_pack(rows, g)
 
+    def scale_and_check(minimum, maximum, weight_scale_2, input_scale=None):
+        if input_scale is not None:
+            return input_scale, 0
+        peak = torch.maximum(minimum.float().abs(), maximum.float().abs())
+        return (peak / 2688.0).clamp_min(torch.finfo(torch.float32).tiny), 0
+
     monkeypatch.setattr(nvfp4_matmul, "nvfp4_chunk_rows", lambda n, k, *, fused=False: 6 if fused else 4)
     monkeypatch.setattr(nvfp4_matmul, "cast_to_device", copy)
     monkeypatch.setattr(nvfp4_matmul, "_fused_pack_health", nvfp4_matmul.TritonKernelHealth())
@@ -1306,7 +1312,11 @@ def test_fused_cache_failure_restarts_with_fresh_operands_from_row_zero(native_r
     monkeypatch.setattr(nvfp4_matmul, "_pack_activation", eager)
     monkeypatch.setattr(nvfp4_matmul, "_fused_activation_supported", lambda x: True)
     monkeypatch.setattr(nvfp4_matmul, "_fused_activation_qualified", lambda x: True)
-    monkeypatch.setattr(nvfp4_matmul, "_load_fused_activation_kernels", lambda: SimpleNamespace(fused_activation=fused))
+    monkeypatch.setattr(
+        nvfp4_matmul,
+        "_load_fused_activation_kernels",
+        lambda: SimpleNamespace(fused_activation=fused, global_scale_and_check=scale_and_check),
+    )
     output = layer(x)
     assert [packer for packer, _ in packed_rows] == ["fused", "fused", "eager", "eager"]
     assert [len(rows) for _, rows in packed_rows] == [6, 1, 4, 3]
@@ -1317,6 +1327,140 @@ def test_fused_cache_failure_restarts_with_fresh_operands_from_row_zero(native_r
         packed, grid, g, layer.weight, layer.weight_scale, layer.weight_scale_2, layer.bias, x.dtype
     )
     torch.testing.assert_close(output, expected[: len(x)])
+
+
+def test_fused_scale_check_cache_failure_retries_with_eager_guard(native_reachable, monkeypatch):
+    layer, _ = _packed_layer()
+    x = torch.randn(3, COLS)
+    checks = []
+
+    def scale_and_check(*args):
+        checks.append(1)
+        raise PermissionError("Triton cache write failed")
+
+    def fused(*args, **kwargs):
+        pytest.fail("packing started before the scale check completed")
+
+    monkeypatch.setattr(nvfp4_matmul, "_fused_pack_health", nvfp4_matmul.TritonKernelHealth())
+    monkeypatch.setattr(nvfp4_matmul, "_fused_activation_qualified", lambda _: True)
+    monkeypatch.setattr(
+        nvfp4_matmul,
+        "_load_fused_activation_kernels",
+        lambda: SimpleNamespace(fused_activation=fused, global_scale_and_check=scale_and_check),
+    )
+    monkeypatch.setattr(nvfp4_matmul, "_scaled_mm", _cpu_scaled_mm)
+
+    output = layer(x)
+
+    packed, grid, g = nvfp4_matmul._pack_activation(x, None)
+    expected = _cpu_scaled_mm(
+        packed, grid, g, layer.weight, layer.weight_scale, layer.weight_scale_2, layer.bias, x.dtype
+    )
+    assert checks == [1]
+    torch.testing.assert_close(output, expected[: len(x)])
+
+
+def test_wrong_finite_fused_global_scale_retries_eager_without_retiring_native(native_reachable, monkeypatch):
+    layer, _ = _packed_layer()
+    x = torch.randn(3, COLS)
+    real_pack = nvfp4_matmul._pack_activation
+    fused_calls = []
+
+    def scale_and_check(minimum, maximum, weight_scale_2, input_scale=None):
+        correct_g = real_pack(x, None)[2]
+        return correct_g * 2, 0
+
+    def fused(rows, g, **kwargs):
+        fused_calls.append(len(rows))
+        return real_pack(rows, g, **kwargs)
+
+    monkeypatch.setattr(nvfp4_matmul, "_fused_pack_health", nvfp4_matmul.TritonKernelHealth())
+    monkeypatch.setattr(nvfp4_matmul, "_fused_variant_locks", {})
+    monkeypatch.setattr(nvfp4_matmul, "_fused_activation_supported", lambda _: True)
+    monkeypatch.setattr(nvfp4_matmul, "_fused_activation_qualified", lambda _: True)
+    monkeypatch.setattr(
+        nvfp4_matmul,
+        "_load_fused_activation_kernels",
+        lambda: SimpleNamespace(fused_activation=fused, global_scale_and_check=scale_and_check),
+    )
+    monkeypatch.setattr(nvfp4_matmul, "_scaled_mm", _cpu_scaled_mm)
+
+    output = layer(x)
+
+    packed, grid, g = real_pack(x, None)
+    expected = _cpu_scaled_mm(
+        packed, grid, g, layer.weight, layer.weight_scale, layer.weight_scale_2, layer.bias, x.dtype
+    )
+    assert fused_calls == [len(x)]
+    assert nvfp4_matmul._fused_pack_health.is_retired(x.device)
+    assert not health.matmul_health.is_retired(x.device)
+    torch.testing.assert_close(output, expected[: len(x)])
+
+
+@pytest.mark.parametrize("rejection", ["execution-mode", "fused-retired"])
+def test_fused_scale_check_rechecks_launch_and_health_before_scalar_kernel(native_reachable, monkeypatch, rejection):
+    layer, _ = _packed_layer()
+    x = torch.randn(3, COLS)
+    fallback_inputs = []
+    scale_checks = []
+    pack_calls = []
+
+    def scale_and_check(*args):
+        scale_checks.append(1)
+        return torch.tensor(1.0), 0
+
+    def fused(*args, **kwargs):
+        pack_calls.append(1)
+        return nvfp4_matmul._pack_activation(args[0], args[1])
+
+    monkeypatch.setattr(nvfp4_matmul, "_fused_pack_health", nvfp4_matmul.TritonKernelHealth())
+    monkeypatch.setattr(nvfp4_matmul, "_fused_activation_supported", lambda _: True)
+    monkeypatch.setattr(nvfp4_matmul, "_fused_activation_qualified", lambda _: True)
+
+    def load_kernels():
+        if rejection == "fused-retired":
+            nvfp4_matmul._fused_pack_health.record_failure(x.device, RuntimeError("retired during prep"))
+        return SimpleNamespace(fused_activation=fused, global_scale_and_check=scale_and_check)
+
+    monkeypatch.setattr(
+        nvfp4_matmul,
+        "_load_fused_activation_kernels",
+        load_kernels,
+    )
+    monkeypatch.setattr(nvfp4_matmul, "nvfp4_chunk_rows", lambda n, k, *, fused=False: 4 if fused else 0)
+    if rejection == "execution-mode":
+        monkeypatch.setattr(nvfp4_matmul.caps, "check_launch", lambda _: False)
+
+    output = nvfp4_matmul.nvfp4_native_linear(
+        x,
+        layer.weight,
+        layer.weight_scale,
+        layer.weight_scale_2,
+        layer.bias,
+        fallback=lambda original: fallback_inputs.append(original) or torch.full((len(original), ROWS), 42.0),
+    )
+
+    assert fallback_inputs == [x]
+    assert torch.equal(output, torch.full_like(output, 42.0))
+    assert scale_checks == []
+    assert pack_calls == []
+
+
+def test_lazy_negative_weight_scale_never_reaches_raw_triton_pointer(native_reachable, monkeypatch):
+    if not hasattr(torch, "_neg_view"):
+        pytest.skip("this torch build does not expose negative views")
+    layer, _ = _packed_layer()
+    layer.weight_scale_2 = torch._neg_view(torch.tensor(0.25))
+    x = torch.randn(3, COLS)
+    monkeypatch.setattr(nvfp4_matmul, "_fused_activation_qualified", lambda _: True)
+    monkeypatch.setattr(
+        nvfp4_matmul,
+        "_load_fused_activation_kernels",
+        lambda: pytest.fail("raw Triton must not read a lazy negative scale view"),
+    )
+
+    with pytest.raises(ValueError, match="weight_scale_2.*positive and finite"):
+        layer(x)
 
 
 @pytest.mark.parametrize(("activation_scale", "weight_scale"), [(None, 1.0), (0.5, 1.0), (1e-20, 1e-20), (1e25, 1e25)])

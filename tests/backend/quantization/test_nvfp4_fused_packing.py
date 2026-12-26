@@ -66,6 +66,30 @@ def _reference_kernel(x: torch.Tensor, input_scale: torch.Tensor | None = None, 
     return _pack_activation(x, input_scale)
 
 
+def _fake_scale_and_check(
+    minimum: torch.Tensor,
+    maximum: torch.Tensor,
+    weight_scale_2: torch.Tensor,
+    input_scale: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, int]:
+    if input_scale is None:
+        from invokeai.backend.quantization.nvfp4 import _e4m3_values_on, _nvfp4_global_scale
+
+        peak = torch.maximum(minimum.float().abs(), maximum.float().abs())
+        global_scale = _nvfp4_global_scale(peak, _e4m3_values_on(minimum.device).flatten()[:127])
+    else:
+        global_scale = input_scale
+    try:
+        nvfp4_matmul._check_global_scale_pair(global_scale, weight_scale_2)
+    except nvfp4_matmul._UnsafeScaleProduct:
+        return global_scale, 4
+    return global_scale, 0
+
+
+def _fake_kernels(fused_activation):
+    return SimpleNamespace(fused_activation=fused_activation, global_scale_and_check=_fake_scale_and_check)
+
+
 def test_unverified_fused_packer_stays_closed_and_uses_eager_reference(packed_operands, monkeypatch):
     x = torch.randn(129, 64)
     monkeypatch.setattr(nvfp4_matmul, "_fused_activation_qualified", lambda x: False)
@@ -95,7 +119,7 @@ def test_fused_first_use_checks_complete_global_and_real_tail_rows_then_reuses_v
     monkeypatch.setattr(
         nvfp4_matmul,
         "_load_fused_activation_kernels",
-        lambda: SimpleNamespace(fused_activation=_reference_kernel),
+        lambda: _fake_kernels(_reference_kernel),
     )
 
     first = packed_operands(x, None)
@@ -131,9 +155,7 @@ def test_a_corrupt_last_real_row_retires_only_fused_packing_and_releases_it_befo
         return real_eager(rows, input_scale)
 
     monkeypatch.setattr(nvfp4_matmul, "_pack_activation", eager_after_cleanup)
-    monkeypatch.setattr(
-        nvfp4_matmul, "_load_fused_activation_kernels", lambda: SimpleNamespace(fused_activation=corrupt_tail)
-    )
+    monkeypatch.setattr(nvfp4_matmul, "_load_fused_activation_kernels", lambda: _fake_kernels(corrupt_tail))
     expected = real_eager(x, None)
 
     actual = packed_operands(x, None)
@@ -157,7 +179,7 @@ def test_a_triton_cache_write_error_uses_eager_and_retries_on_a_later_call(packe
             raise PermissionError("Triton cache write failed: [WinError 5] Access is denied")
         return _reference_kernel(rows, input_scale)
 
-    monkeypatch.setattr(nvfp4_matmul, "_load_fused_activation_kernels", lambda: SimpleNamespace(fused_activation=flaky))
+    monkeypatch.setattr(nvfp4_matmul, "_load_fused_activation_kernels", lambda: _fake_kernels(flaky))
     expected = _pack_activation(x, None)
 
     first = packed_operands(x, None)
@@ -186,9 +208,7 @@ def test_a_known_recoverable_triton_launch_error_retires_only_fused_packing(pack
     def failed(rows, input_scale=None, **kwargs):
         raise RuntimeError("Triton Error [CUDA]: invalid argument")
 
-    monkeypatch.setattr(
-        nvfp4_matmul, "_load_fused_activation_kernels", lambda: SimpleNamespace(fused_activation=failed)
-    )
+    monkeypatch.setattr(nvfp4_matmul, "_load_fused_activation_kernels", lambda: _fake_kernels(failed))
 
     actual = packed_operands(x, None)
     expected = _pack_activation(x, None)
@@ -209,7 +229,7 @@ def test_negative_views_never_reach_fused_packer_even_after_a_variant_was_warmed
         kernel_calls.append((rows, input_scale))
         return _reference_kernel(rows, input_scale)
 
-    monkeypatch.setattr(nvfp4_matmul, "_load_fused_activation_kernels", lambda: SimpleNamespace(fused_activation=pack))
+    monkeypatch.setattr(nvfp4_matmul, "_load_fused_activation_kernels", lambda: _fake_kernels(pack))
     packed_operands(x, None)
     packed_operands(x, None)
     warmed_calls = len(kernel_calls)
@@ -236,6 +256,7 @@ def test_adjacent_calibrated_fp32_views_get_separate_first_use_validation(packed
     storage = torch.tensor([0.5, 0.5, 0.5, 0.5])
     first_scale = storage[0].detach()
     adjacent_scale = storage[1].detach()
+    scales_before = storage.clone()
     assert first_scale._base is None and adjacent_scale._base is None
     assert first_scale.data_ptr() % 16 != adjacent_scale.data_ptr() % 16
     eager_rows = []
@@ -251,7 +272,7 @@ def test_adjacent_calibrated_fp32_views_get_separate_first_use_validation(packed
         return _reference_kernel(rows, input_scale)
 
     monkeypatch.setattr(nvfp4_matmul, "_pack_activation", counted_eager)
-    monkeypatch.setattr(nvfp4_matmul, "_load_fused_activation_kernels", lambda: SimpleNamespace(fused_activation=pack))
+    monkeypatch.setattr(nvfp4_matmul, "_load_fused_activation_kernels", lambda: _fake_kernels(pack))
 
     first = packed_operands(x, first_scale)
     second = packed_operands(x, adjacent_scale)
@@ -265,6 +286,7 @@ def test_adjacent_calibrated_fp32_views_get_separate_first_use_validation(packed
         adjacent_scale.data_ptr() % 16,
         adjacent_scale.data_ptr() % 16,
     ]
+    assert torch.equal(storage, scales_before)
     assert eager_rows == [32, 32]
 
 
@@ -283,9 +305,7 @@ def test_unknown_and_fatal_errors_propagate_without_retiring(packed_operands, mo
     def failed(rows, input_scale=None, **kwargs):
         raise error
 
-    monkeypatch.setattr(
-        nvfp4_matmul, "_load_fused_activation_kernels", lambda: SimpleNamespace(fused_activation=failed)
-    )
+    monkeypatch.setattr(nvfp4_matmul, "_load_fused_activation_kernels", lambda: _fake_kernels(failed))
 
     with pytest.raises(type(error)):
         packed_operands(x, None)
@@ -308,9 +328,7 @@ def test_cache_path_resource_errors_propagate_without_eager_retry_or_retirement(
     def failed(rows, input_scale=None, **kwargs):
         raise error
 
-    monkeypatch.setattr(
-        nvfp4_matmul, "_load_fused_activation_kernels", lambda: SimpleNamespace(fused_activation=failed)
-    )
+    monkeypatch.setattr(nvfp4_matmul, "_load_fused_activation_kernels", lambda: _fake_kernels(failed))
     eager_calls = []
     monkeypatch.setattr(nvfp4_matmul, "_pack_activation", lambda *args, **kwargs: eager_calls.append(True))
 
@@ -327,7 +345,7 @@ def test_oom_propagates_without_eager_retry_or_pack_retirement(packed_operands, 
     def oom(rows, input_scale=None, **kwargs):
         raise torch.OutOfMemoryError("CUDA out of memory")
 
-    monkeypatch.setattr(nvfp4_matmul, "_load_fused_activation_kernels", lambda: SimpleNamespace(fused_activation=oom))
+    monkeypatch.setattr(nvfp4_matmul, "_load_fused_activation_kernels", lambda: _fake_kernels(oom))
     eager_calls = []
     real_eager = nvfp4_matmul._pack_activation
 
@@ -366,7 +384,7 @@ def test_concurrent_first_calls_validate_one_variant_once_even_during_eviction(p
     monkeypatch.setattr(
         nvfp4_matmul,
         "_load_fused_activation_kernels",
-        lambda: SimpleNamespace(fused_activation=blocking_pack),
+        lambda: _fake_kernels(blocking_pack),
     )
     with ThreadPoolExecutor(max_workers=2) as pool:
         first = pool.submit(packed_operands, x, None)
@@ -400,7 +418,7 @@ def test_a_subnormal_scale_product_retries_the_same_layer_on_its_next_input(fuse
         pack_calls += 1
         return _reference_kernel(x, input_scale)
 
-    monkeypatch.setattr(nvfp4_matmul, "_load_fused_activation_kernels", lambda: SimpleNamespace(fused_activation=pack))
+    monkeypatch.setattr(nvfp4_matmul, "_load_fused_activation_kernels", lambda: _fake_kernels(pack))
 
     class _ScalingType:
         BlockWise1x16 = object()
@@ -547,9 +565,7 @@ def test_validation_rejects_a_global_scale_based_on_only_the_trailing_rows(packe
         local_g = _reference_kernel(rows[-256:], None)[2]
         return _reference_kernel(rows, local_g)
 
-    monkeypatch.setattr(
-        nvfp4_matmul, "_load_fused_activation_kernels", lambda: SimpleNamespace(fused_activation=wrong_global)
-    )
+    monkeypatch.setattr(nvfp4_matmul, "_load_fused_activation_kernels", lambda: _fake_kernels(wrong_global))
 
     packed_operands(x, None)
 
@@ -568,9 +584,7 @@ def test_successful_early_chunks_cannot_reset_a_late_cache_failure_streak(packed
         return _reference_kernel(rows, g)
 
     monkeypatch.setattr(nvfp4_matmul, "nvfp4_chunk_rows", lambda n, k, *, fused=False: 4)
-    monkeypatch.setattr(
-        nvfp4_matmul, "_load_fused_activation_kernels", lambda: SimpleNamespace(fused_activation=partial)
-    )
+    monkeypatch.setattr(nvfp4_matmul, "_load_fused_activation_kernels", lambda: _fake_kernels(partial))
     for _ in range(MAX_CACHE_FAILURES + 1):
         packed_operands(x)
     assert failures == MAX_CACHE_FAILURES
@@ -606,9 +620,7 @@ def test_new_fused_tail_can_replace_a_cold_variant_without_relaunching_the_full_
     monkeypatch.setattr(nvfp4_matmul, "_scaled_mm", count_launch)
     monkeypatch.setattr(nvfp4_matmul, "_validate_fused_activation", count_checks)
     monkeypatch.setattr(nvfp4_matmul, "cast_to_device", count_weights)
-    monkeypatch.setattr(
-        nvfp4_matmul, "_load_fused_activation_kernels", lambda: SimpleNamespace(fused_activation=_reference_kernel)
-    )
+    monkeypatch.setattr(nvfp4_matmul, "_load_fused_activation_kernels", lambda: _fake_kernels(_reference_kernel))
     for rows in (9, 11, 11, 9):
         packed_operands(torch.ones(rows, 64))
     assert len(transfers) == 4 and len(launches) == 8

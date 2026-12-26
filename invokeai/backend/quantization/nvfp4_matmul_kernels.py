@@ -8,6 +8,87 @@ import torch
 import triton
 import triton.language as tl
 
+_FP32_TINY = 1.1754943508222875e-38
+_FP32_MAX = 3.4028234663852886e38
+
+
+@triton.jit
+def _scale_and_check_kernel(
+    MINIMUM,
+    MAXIMUM,
+    INPUT_SCALE,
+    WEIGHT_SCALE_2,
+    GLOBAL_SCALE,
+    STATUS,
+    DYNAMIC: tl.constexpr,
+    FP32_TINY: tl.constexpr,
+    FP32_MAX: tl.constexpr,
+):
+    minimum = tl.load(MINIMUM).to(tl.float32)
+    maximum = tl.load(MAXIMUM).to(tl.float32)
+    source_finite = (
+        (minimum == minimum) & (maximum == maximum) & (tl.abs(minimum) <= FP32_MAX) & (tl.abs(maximum) <= FP32_MAX)
+    )
+    if DYNAMIC:
+        peak = tl.maximum(tl.abs(minimum), tl.abs(maximum))
+        global_scale = tl.maximum(tl.div_rn(peak, 2688.0), FP32_TINY)
+    else:
+        global_scale = tl.load(INPUT_SCALE).to(tl.float32)
+
+    weight_scale_2 = tl.load(WEIGHT_SCALE_2).to(tl.float32)
+    product = global_scale * weight_scale_2
+    valid_activation_scale = (global_scale > 0.0) & (global_scale == global_scale) & (tl.abs(global_scale) <= FP32_MAX)
+    valid_weight_scale = (
+        (weight_scale_2 > 0.0) & (weight_scale_2 == weight_scale_2) & (tl.abs(weight_scale_2) <= FP32_MAX)
+    )
+    valid_product = (product == product) & (tl.abs(product) <= FP32_MAX) & (tl.abs(product) >= FP32_TINY)
+    status = (
+        (~valid_activation_scale).to(tl.int32)
+        | ((~valid_weight_scale).to(tl.int32) << 1)
+        | ((~valid_product).to(tl.int32) << 2)
+    )
+    if DYNAMIC:
+        status = status | ((~source_finite).to(tl.int32))
+    else:
+        status = status | ((~source_finite).to(tl.int32) << 3)
+    if DYNAMIC:
+        tl.store(GLOBAL_SCALE, global_scale)
+    tl.store(STATUS, status)
+
+
+def global_scale_and_check(
+    minimum: torch.Tensor,
+    maximum: torch.Tensor,
+    weight_scale_2: torch.Tensor,
+    input_scale: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, int]:
+    """Derive/check one global pair from device extrema with one scalar host read.
+
+    Status bits are activation-invalid, weight-invalid, product-unsafe, then static-input-nonfinite.
+    """
+    dynamic = input_scale is None
+    if dynamic:
+        global_scale = torch.empty((), dtype=torch.float32, device=minimum.device)
+    else:
+        assert input_scale is not None
+        global_scale = input_scale
+    status = torch.empty((), dtype=torch.int32, device=minimum.device)
+    with torch.cuda.device(minimum.device):
+        _scale_and_check_kernel[(1,)](
+            minimum,
+            maximum,
+            minimum if dynamic else input_scale,
+            weight_scale_2,
+            global_scale,
+            status,
+            dynamic,
+            _FP32_TINY,
+            _FP32_MAX,
+            num_warps=1,
+            enable_fp_fusion=False,
+        )
+    return global_scale, int(status.item())
+
 
 @triton.jit
 def _e4m3_value(index):

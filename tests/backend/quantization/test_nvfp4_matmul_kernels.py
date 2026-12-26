@@ -2,6 +2,7 @@
 
 import importlib
 import importlib.util
+import math
 
 import pytest
 import torch
@@ -20,6 +21,10 @@ pytestmark = [
 
 def _fused_activation():
     return importlib.import_module("invokeai.backend.quantization.nvfp4_matmul_kernels").fused_activation
+
+
+def _global_scale_and_check():
+    return importlib.import_module("invokeai.backend.quantization.nvfp4_matmul_kernels").global_scale_and_check
 
 
 def _reconstruct(packed: torch.Tensor, grid: torch.Tensor, g: torch.Tensor, rows: int, cols: int) -> torch.Tensor:
@@ -48,6 +53,117 @@ def _assert_matches_reference(x: torch.Tensor, input_scale: torch.Tensor | None 
         _reconstruct(packed, grid, g, x.shape[0], x.shape[1]),
         _reconstruct(expected_packed, expected_grid, expected_g, x.shape[0], x.shape[1]),
     )
+
+
+@pytest.mark.parametrize(
+    ("source", "weight_scale_2"),
+    [
+        (0.0, 2.0),
+        (1e-40, 2.0),
+        (1.0, 0.25),
+        # BF16 0x064f exposes the scalar-divisor reciprocal difference: 10,335,964 vs 10,335,963.
+        (float.fromhex("0x1.9ep-115"), 2.0),
+        (-1.0, 0.25),
+        (float(torch.finfo(torch.bfloat16).max), 0.25),
+        (float("-inf"), 0.25),
+        (float("nan"), 0.25),
+    ],
+    ids=[
+        "zero-clamps-to-tiny",
+        "subnormal-peak-clamps-to-tiny",
+        "normal-positive",
+        "reciprocal-sensitive-bf16-peak",
+        "normal-negative",
+        "max-bf16",
+        "infinity",
+        "nan",
+    ],
+)
+def test_fused_dynamic_scale_matches_eager_and_reports_invalid_source(source: float, weight_scale_2: float) -> None:
+    x = torch.full((16, 64), source, dtype=torch.bfloat16, device="cuda")
+    minimum, maximum = torch.aminmax(x)
+    weight = torch.tensor(weight_scale_2, dtype=torch.float32, device="cuda")
+
+    g, status = _global_scale_and_check()(minimum, maximum, weight)
+
+    if not math.isfinite(source):
+        assert status & 1
+        assert not status & 2
+        return
+    from invokeai.backend.quantization.nvfp4 import _e4m3_values_on, _nvfp4_global_scale
+
+    peak = torch.maximum(minimum.float().abs(), maximum.float().abs())
+    expected = _nvfp4_global_scale(peak, _e4m3_values_on(x.device).flatten()[:127])
+    assert torch.equal(g, expected)
+    assert status == 0
+
+
+@pytest.mark.parametrize(
+    ("activation_scale", "weight_scale_2", "expected_status"),
+    [
+        (2.0**-141, 2.0**15, 0),
+        (2.0**-149, 2.0**23, 0),
+        (2.0**-149, 2.0**22, 4),
+        (1e-30, 1e-30, 4),
+        (1e25, 1e25, 4),
+        (0.0, 0.5, 5),
+        (-1.0, 0.5, 1),
+        (0.5, -1.0, 2),
+        (0.5, float("nan"), 6),
+    ],
+    ids=[
+        "product-at-tiny",
+        "min-subnormal-times-large",
+        "product-subnormal",
+        "product-zero",
+        "product-infinite",
+        "zero-activation",
+        "negative-activation",
+        "negative-weight",
+        "nan-weight",
+    ],
+)
+def test_fused_static_scale_guard_matches_fp32_product_boundary(
+    activation_scale: float, weight_scale_2: float, expected_status: int
+) -> None:
+    x = torch.zeros((16, 64), dtype=torch.bfloat16, device="cuda")
+    minimum, maximum = torch.aminmax(x)
+    scale = torch.tensor(activation_scale, dtype=torch.float32, device="cuda")
+    weight = torch.tensor(weight_scale_2, dtype=torch.float32, device="cuda")
+
+    _, status = _global_scale_and_check()(minimum, maximum, weight, scale)
+
+    assert status == expected_status
+
+
+def test_fused_static_guard_preserves_adjacent_scale_views_and_returns_the_same_pointer() -> None:
+    x = torch.ones((16, 64), dtype=torch.bfloat16, device="cuda")
+    minimum, maximum = torch.aminmax(x)
+    storage = torch.tensor([0.5, 0.5, 0.5, 0.5], dtype=torch.float32, device="cuda")
+    first_scale, adjacent_scale = (storage[index].detach() for index in (0, 1))
+    assert first_scale.data_ptr() % 16 != adjacent_scale.data_ptr() % 16
+    before = storage.clone()
+    weight = torch.tensor(0.25, dtype=torch.float32, device="cuda")
+
+    for scale in (first_scale, adjacent_scale):
+        global_scale, status = _global_scale_and_check()(minimum, maximum, weight, scale)
+        assert global_scale.data_ptr() == scale.data_ptr()
+        assert status == 0
+
+    assert torch.equal(storage, before)
+
+
+@pytest.mark.parametrize("source", [float("inf"), float("nan")], ids=["infinity", "nan"])
+def test_fused_static_scale_guard_reports_nonfinite_source_before_scale_errors(source: float) -> None:
+    x = torch.zeros((16, 64), dtype=torch.bfloat16, device="cuda")
+    x[0, 0] = source
+    minimum, maximum = torch.aminmax(x)
+    scale = torch.tensor(0.5, dtype=torch.float32, device="cuda")
+    weight = torch.tensor(0.25, dtype=torch.float32, device="cuda")
+
+    _, status = _global_scale_and_check()(minimum, maximum, weight, scale)
+
+    assert status == 8
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])

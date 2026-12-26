@@ -14,6 +14,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from importlib import metadata
 from types import ModuleType
+from typing import TypeVar
 
 import torch
 
@@ -113,6 +114,7 @@ class _UnsafeScaleProduct(Exception):
 # padding off the result.
 _GEMM_ROW_ALIGNMENT = 16
 _FUSED_KERNELS_MODULE = "invokeai.backend.quantization.nvfp4_matmul_kernels"
+_FusedResult = TypeVar("_FusedResult")
 _MAX_FUSED_VARIANTS = 128
 _FUSED_VALIDATION_ROWS = 256
 
@@ -222,8 +224,10 @@ def _load_fused_activation_kernels() -> ModuleType | str:
         if is_missing_triton(exc):
             return f"it needs {TRITON_REQUIREMENT}"
         raise
-    if not callable(getattr(kernels, "fused_activation", None)):
-        return "its Triton module does not provide fused_activation"
+    if not callable(getattr(kernels, "fused_activation", None)) or not callable(
+        getattr(kernels, "global_scale_and_check", None)
+    ):
+        return "its Triton module does not provide fused activation and scale checks"
     return kernels
 
 
@@ -413,6 +417,19 @@ def _log_fused_unavailable_once(device: torch.device, reason: str) -> None:
     logger.info(f"nvfp4 fused activation packing is unavailable on {device}: {reason}. Using eager packing.")
 
 
+def _run_fused_kernel(device: torch.device, run: Callable[[], _FusedResult]) -> _FusedResult:
+    """Retry only the same narrow Triton failures handled by the fused activation packer."""
+    try:
+        return run()
+    except (OSError, RuntimeError) as exc:
+        if is_oom_error(exc):
+            raise
+        if not ((isinstance(exc, OSError) and _is_triton_cache_error(exc)) or _is_recoverable_fused_error(exc)):
+            raise
+        _record_fused_failure(device, exc)
+        raise _RetryWithEager from None
+
+
 def _select_fused_kernels(x: torch.Tensor, input_scale: torch.Tensor | None) -> ModuleType | None:
     if (
         (input_scale is not None and input_scale.is_neg())
@@ -439,17 +456,14 @@ def _pack_fused(
             raise _RetryWithEager
         if not caps.check_launch(context):
             raise _ContextChanged
-        try:
+
+        def pack_and_validate() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
             packed, grid, actual_g = kernels.fused_activation(x, g, source_checked=True)
             if validate:
                 _validate_fused_activation(x, packed, grid, actual_g, g)
-        except (OSError, RuntimeError) as exc:
-            if is_oom_error(exc):
-                raise
-            if not ((isinstance(exc, OSError) and _is_triton_cache_error(exc)) or _is_recoverable_fused_error(exc)):
-                raise
-            _record_fused_failure(x.device, exc)
-            raise _RetryWithEager from None
+            return packed, grid, actual_g
+
+        packed, grid, _ = _run_fused_kernel(x.device, pack_and_validate)
         if _fused_pack_health.is_retired(x.device):
             raise _RetryWithEager
         return packed, grid
@@ -516,7 +530,8 @@ def _launch_scaled_mm(
 
     n, k = weight.shape[0], x.shape[-1]
     rows = x.numel() // k
-    kernels = _select_fused_kernels(x, input_scale) if use_fused_activation else None
+    # Triton loads raw pointers and does not apply PyTorch's lazy negative-view bit.
+    kernels = _select_fused_kernels(x, input_scale) if use_fused_activation and not weight_scale_2.is_neg() else None
     chunk_rows = nvfp4_chunk_rows(n, k, fused=True) if kernels is not None else 0
     if not chunk_rows:
         kernels = None
@@ -532,14 +547,32 @@ def _launch_scaled_mm(
 
     # aminmax can make a contiguous copy on strided inputs. Separate reductions leave x in place.
     minimum, maximum = torch.aminmax(x) if x.is_contiguous() else (x.amin(), x.amax())
-    if input_scale is None:
+    if kernels is not None:
+        if _fused_pack_health.is_retired(x.device):
+            raise _RetryWithEager
+        if not caps.check_launch(context):
+            raise _ContextChanged
+        g, scale_status = _run_fused_kernel(
+            x.device,
+            lambda: kernels.global_scale_and_check(minimum, maximum, weight_scale_2, input_scale),
+        )
+        if scale_status & 8:
+            raise ValueError("nvfp4 activation values must be finite when using a static input_scale")
+        if scale_status & 1:
+            raise ValueError("nvfp4 activation global scale must be positive and finite")
+        if scale_status & 2:
+            raise ValueError("nvfp4 weight_scale_2 global scale must be positive and finite")
+        if scale_status & 4:
+            raise _UnsafeScaleProduct("the valid global scales have a zero, subnormal or overflowing FP32 product")
+    elif input_scale is None:
         peak = torch.maximum(maximum.float().abs(), minimum.float().abs())
         g = _nvfp4_global_scale(peak, _e4m3_values_on(x.device).flatten()[:127])
+        _check_global_scale_pair(g, weight_scale_2)
     else:
         if not (torch.isfinite(minimum) & torch.isfinite(maximum)).item():
             raise ValueError("nvfp4 activation values must be finite when using a static input_scale")
         g = input_scale
-    _check_global_scale_pair(g, weight_scale_2)
+        _check_global_scale_pair(g, weight_scale_2)
 
     weight = cast_to_device(weight, x.device)
     weight_scale = cast_to_device(weight_scale, x.device).view(torch.uint8)
@@ -557,10 +590,10 @@ def _launch_scaled_mm(
 
     def validate(chunk: torch.Tensor, packed: torch.Tensor, grid: torch.Tensor, result: torch.Tensor) -> None:
         nonlocal global_checked
-        if not global_checked:
-            validation.validate_nvfp4_global_scale(x=x, g=g, input_scale=input_scale)
-            global_checked = True
         try:
+            if not global_checked:
+                validation.validate_nvfp4_global_scale(x=x, g=g, input_scale=input_scale)
+                global_checked = True
             validation.validate_nvfp4_result(
                 x=chunk,
                 packed=packed,

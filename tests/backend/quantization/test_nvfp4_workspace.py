@@ -131,13 +131,20 @@ def test_real_packing_checks_fit_streamed_reservation(monkeypatch: pytest.Monkey
         grid[: len(x)].fill_(0x33)
         return packed, block_scale_grid(grid), g
 
+    def scale_and_check(minimum, maximum, weight_scale_2, input_scale=None):
+        assert input_scale is not None
+        nvfp4_matmul._check_global_scale_pair(input_scale, weight_scale_2)
+        return input_scale, 0
+
     if fused:
         monkeypatch.setattr(nvfp4_matmul, "_fused_pack_health", TritonKernelHealth())
         monkeypatch.setattr(nvfp4_matmul, "_fused_variant_locks", {})
         monkeypatch.setattr(nvfp4_matmul, "_fused_activation_supported", lambda x: True)
         monkeypatch.setattr(nvfp4_matmul, "_fused_activation_qualified", lambda x: True)
         monkeypatch.setattr(
-            nvfp4_matmul, "_load_fused_activation_kernels", lambda: SimpleNamespace(fused_activation=fused_kernel)
+            nvfp4_matmul,
+            "_load_fused_activation_kernels",
+            lambda: SimpleNamespace(fused_activation=fused_kernel, global_scale_and_check=scale_and_check),
         )
 
     def launch(packed, grid, g, weight, weight_scale, weight_scale_2, bias, dtype):
