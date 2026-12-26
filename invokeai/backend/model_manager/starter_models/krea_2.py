@@ -53,8 +53,9 @@ krea2_turbo_nvfp4 = StarterModel(
     base=BaseModelType.Krea2,
     source="https://huggingface.co/Comfy-Org/Krea-2/resolve/main/diffusion_models/krea2_turbo_nvfp4.safetensors",
     description="Krea-2 Turbo transformer in Comfy-Org's nvfp4 build: under a third of the full-precision "
-    "transformer's memory (~7.7GB), about the size of the Q4_K_M GGUF. It saves memory, not time - the weights are "
-    "decoded every step. Ships only the transformer, so the Qwen-Image VAE and Qwen3-VL encoder are installed as "
+    "transformer's memory (~7.7GB), about the size of the Q4_K_M GGUF. By default, its 4-bit weights are decoded "
+    "each step. NVFP4 Compute can use native FP4 matmuls when enabled and supported by your runtime. Ships only the "
+    "transformer, so the Qwen-Image VAE and Qwen3-VL encoder are installed as "
     "dependencies.",
     type=ModelType.Main,
     variant=Krea2VariantType.Turbo,
