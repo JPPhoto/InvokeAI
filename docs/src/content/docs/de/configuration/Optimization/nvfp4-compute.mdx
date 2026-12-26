@@ -20,6 +20,21 @@ InvokeAI dekodiert jede Schicht für den jeweiligen Aufruf und gibt die temporä
 FP32-Eingaben behalten ihre jeweilige Präzision. Um nach einem Test zur Dekodierung zurückzukehren, setze den
 Schalter auf `false` und starte InvokeAI neu. Native Berechnung kann Bilder bei gleichem Seed verändern.
 
+## Die besten Ergebnisse auf Blackwell oder anderen NVFP4-fähigen GPUs
+
+1. **Verwende eine veröffentlichte NVFP4-Datei, wenn verfügbar.** Stelle im Model Manager **Weight Storage** →
+   **Default**. So bleiben die veröffentlichten Gewichte erhalten und eine Konvertierung beim erneuten Laden entfällt.
+2. **Speichere für regelmäßige Nutzung eine eigene Kopie.** Öffne bei einem kompatiblen BF16-Modell
+   [**Save quantized copy**](/users-guide/models/introduction/#save-a-quantized-copy) und wähle im Dialog **NVFP4**.
+   Lade die neue Kopie mit **Weight Storage** → **Default** und behalte die BF16-Originaldatei zum Vergleichen.
+3. **Konvertiere beim Laden für gelegentliche Nutzung.** Stelle **Weight Storage** → **NVFP4**, ohne eine Kopie
+   zu speichern. Die Konvertierung erfolgt beim erneuten Laden des Modells wieder, aber nicht bei jeder Generierung.
+
+Native Berechnung ist eine separate Einstellung, und Blackwell-Fähigkeit allein qualifiziert eine GPU nicht, daher
+prüfe [Voraussetzungen für native Ausführung](#native-eligibility) und [Erster Einsatz und Fehlerbehandlung](#first-use-and-fallback)
+für Geräteanforderungen und Laufzeitbestätigung. Vergleiche Laufzeit und Ausgabe von BF16 und NVFP4 mit demselben
+üblichen Prompt, Seed, derselben Auflösung und denselben Adaptern. Behalte BF16, wenn die Unterschiede wichtig sind.
+
 ## Voraussetzungen für native Ausführung
 
 InvokeAI versucht die native Multiplikation nur bei BF16-Inferenz im CUDA-Standardstream mit genau einer sichtbaren

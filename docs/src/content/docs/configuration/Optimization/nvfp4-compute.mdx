@@ -20,6 +20,21 @@ decodes each layer for the current call, then releases the temporary weights. FP
 respective precision. To return to this behavior after trying native compute, set the switch to `false` and
 restart InvokeAI. Native compute can change images at the same seed.
 
+## For best results on Blackwell or other NVFP4-capable GPUs
+
+1. **Use a published NVFP4 checkpoint when available.** In Model Manager, set **Weight Storage** → **Default**.
+   This keeps the published weights and skips conversion on reload.
+2. **Save your own copy for regular use.** If you have a compatible BF16 model, open
+   [**Save quantized copy**](/users-guide/models/introduction/#save-a-quantized-copy) and select **NVFP4** in the
+   dialog. Load the new copy with **Weight Storage** → **Default**, and keep the BF16 original for comparison.
+3. **Convert on load for occasional use.** Set **Weight Storage** → **NVFP4** without saving a copy. Conversion
+   runs again when the model reloads, not for each generation.
+
+Native compute is a separate setting, and Blackwell capability alone does not qualify a GPU, so check
+[Native eligibility](#native-eligibility) and [First use and fallback](#first-use-and-fallback) for device
+requirements and runtime confirmation. Compare BF16 and NVFP4 timing and output with the same prompt, seed,
+resolution and adapters you normally use, and keep BF16 if the differences matter.
+
 ## Native eligibility
 
 InvokeAI tries native multiplication only for BF16 inference on the default CUDA stream with one visible GPU

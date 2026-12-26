@@ -20,6 +20,21 @@ InvokeAI decodifica cada capa para esa llamada y después libera los pesos tempo
 conservan su precisión. Para volver a este comportamiento tras probar el cómputo nativo, cambia el ajuste a `false`
 y reinicia InvokeAI. El cómputo nativo puede cambiar las imágenes con la misma semilla.
 
+## Para obtener los mejores resultados en Blackwell u otras GPU compatibles con NVFP4
+
+1. **Usa un checkpoint NVFP4 publicado cuando esté disponible.** En Model Manager, selecciona
+   **Weight Storage** → **Default**. Así se conservan los pesos publicados y se omite la conversión al volver a cargarlo.
+2. **Guarda tu propia copia para el uso habitual.** Si tienes un modelo BF16 compatible, abre
+   [**Save quantized copy**](/users-guide/models/introduction/#save-a-quantized-copy) y selecciona **NVFP4** en el
+   diálogo. Carga la nueva copia con **Weight Storage** → **Default** y conserva el archivo BF16 original para comparar.
+3. **Convierte al cargar para un uso ocasional.** Selecciona **Weight Storage** → **NVFP4** sin guardar una copia.
+   La conversión se repite al volver a cargar el modelo, no en cada generación.
+
+El cálculo nativo es una opción independiente y la capacidad Blackwell por sí sola no cualifica una GPU, así que
+consulta [Requisitos para la ejecución nativa](#native-eligibility) y [Primer uso y gestión de fallos](#first-use-and-fallback)
+para comprobar los requisitos del dispositivo y la ejecución nativa. Compara el tiempo y la salida de BF16 y NVFP4
+con el mismo prompt, semilla, resolución y adapters que sueles usar, y conserva BF16 si las diferencias importan.
+
 ## Requisitos para la ejecución nativa
 
 InvokeAI solo intenta la multiplicación nativa en inferencia BF16 con el flujo predeterminado de CUDA, una sola GPU
