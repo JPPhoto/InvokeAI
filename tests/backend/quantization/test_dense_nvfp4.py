@@ -227,6 +227,24 @@ def test_overlapping_unselected_output_alias_prevents_packing(tmp_path) -> None:
     )
 
 
+@pytest.mark.parametrize("overlapping", [False, True], ids=["disjoint", "overlapping"])
+def test_shared_model_storage_packs_only_disjoint_weight_views(tmp_path, overlapping: bool) -> None:
+    path = tmp_path / "shared-model-storage.safetensors"
+    save_file({"attention.q.weight": torch.ones(128, 64), "attention.k.weight": torch.ones(128, 64)}, path)
+    model = torch.nn.Module()
+    _add_linear(model, "attention.q")
+    _add_linear(model, "attention.k")
+    backing = torch.ones(256, 64)
+    second_start = 64 if overlapping else 128
+    model.attention.q.weight = torch.nn.Parameter(backing[:128], requires_grad=False)
+    model.attention.k.weight = torch.nn.Parameter(backing[second_start : second_start + 128], requires_grad=False)
+
+    result = _read(path, model, lambda *_args, **_kwargs: None)
+
+    assert result is not None
+    assert set(result.nvfp4_payloads) == (set() if overlapping else {"attention.q", "attention.k"})
+
+
 def test_tied_meta_model_parameters_are_left_dense(tmp_path) -> None:
     path = tmp_path / "tied.safetensors"
     q = torch.ones(128, 64)
@@ -463,8 +481,8 @@ def test_decode_overflow_readmits_dense_fallback_before_return(tmp_path, monkeyp
     payload_refs: list[weakref.ReferenceType] = []
     original_encode = dense_weights._encode_candidate
 
-    def track_payload(weight, candidate):
-        payload = original_encode(weight, candidate)
+    def track_payload(weight, candidate, check_cancelled=None, report_progress=None):
+        payload = original_encode(weight, candidate, check_cancelled, report_progress)
         payload_refs.append(weakref.ref(payload))
         return payload
 

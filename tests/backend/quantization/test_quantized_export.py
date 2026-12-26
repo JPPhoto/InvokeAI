@@ -247,18 +247,25 @@ def test_export_cancellation_inside_nvfp4_encoder_removes_staged_file(tmp_path) 
     source, model, _weight, _extra = _source_file(tmp_path, "nvfp4", rows=256, columns=64)
     destination = tmp_path / "staging" / "copy.safetensors"
     destination.parent.mkdir()
-    calls = 0
+    progress: list[float] = []
 
-    def cancel_after_first_encoder_chunk() -> None:
-        nonlocal calls
-        calls += 1
-        if calls == 5:
+    def cancel_after_progress() -> None:
+        # This interval covers the single eligible layer's encoder before it reports completion at 0.85.
+        if progress and progress[-1] >= 0.5:
+            assert destination.is_file()
             raise RuntimeError("cancelled")
 
     with pytest.raises(RuntimeError, match="cancelled"):
-        _write(source, destination, model, "nvfp4", check_cancelled=cancel_after_first_encoder_chunk)
+        _write(
+            source,
+            destination,
+            model,
+            "nvfp4",
+            check_cancelled=cancel_after_progress,
+            report_progress=progress.append,
+        )
 
-    assert calls == 5
+    assert progress[-1] < 0.8
     assert not destination.exists()
 
 

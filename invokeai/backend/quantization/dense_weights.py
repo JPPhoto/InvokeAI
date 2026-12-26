@@ -487,35 +487,31 @@ def read_dense_weights(
 
                             candidate_progress(0.0)
                         if storage == "nvfp4":
-                            if check_cancelled is None and candidate_progress is None:
-                                payload = _encode_candidate(value, candidate)
-                            else:
-                                payload = _encode_candidate(value, candidate, check_cancelled, candidate_progress)
+                            payload = _encode_candidate(value, candidate, check_cancelled, candidate_progress)
                             decoded_fits = _decoded_fits_dtype(payload, dtype, check_cancelled)
                             fallback_reason = f"decoded values do not fit {dtype}"
                         elif storage == "fp8_invokeai":
-                            args = (value, candidate.path, dtype, candidate.row_chunk, candidate.encode_device)
-                            encoded_fp8 = (
-                                _encode_scaled_fp8_weight(*args)
-                                if (check_cancelled is None and candidate_progress is None)
-                                else _encode_scaled_fp8_weight(*args, check_cancelled, candidate_progress)
+                            encoded_fp8 = _encode_scaled_fp8_weight(
+                                value,
+                                candidate.path,
+                                dtype,
+                                candidate.row_chunk,
+                                candidate.encode_device,
+                                check_cancelled,
+                                candidate_progress,
                             )
-                            del args
                             decoded_fits = encoded_fp8 is not None
                             fallback_reason = f"decoded values do not fit {dtype}"
                         else:
-                            args = (value, candidate.path, dtype, candidate.row_chunk)
-                            encoded_int8 = (
-                                _encode_int8_weight(*args, encode_device=candidate.encode_device)
-                                if (check_cancelled is None and candidate_progress is None)
-                                else _encode_int8_weight(
-                                    *args,
-                                    check_cancelled,
-                                    candidate_progress,
-                                    encode_device=candidate.encode_device,
-                                )
+                            encoded_int8 = _encode_int8_weight(
+                                value,
+                                candidate.path,
+                                dtype,
+                                candidate.row_chunk,
+                                check_cancelled,
+                                candidate_progress,
+                                encode_device=candidate.encode_device,
                             )
-                            del args
                             decoded_fits = encoded_int8 is not None
                             fallback_reason = f"the FP32 rotation overflowed or decoded values do not fit {dtype}"
                         if track_progress:
@@ -747,14 +743,15 @@ def _select_candidates(
 
     modules = list(model.named_modules(remove_duplicate=False))
     module_names: dict[int, list[str]] = {}
-    model_weight_ranges: list[tuple[str, int, int, int, int]] = []
+    model_weight_ranges: dict[int, list[tuple[str, int, int]]] = {}
     for path, module in modules:
         check_cancelled and check_cancelled()
         module_names.setdefault(id(module), []).append(path)
         weight = getattr(module, "weight", None)
         if isinstance(weight, torch.Tensor) and weight.numel():
             start, end = _storage_bounds(weight)
-            model_weight_ranges.append((path, id(weight), weight.untyped_storage()._cdata, start, end))
+            storage_id = weight.untyped_storage()._cdata
+            model_weight_ranges.setdefault(storage_id, []).append((path, start, end))
 
     cuda_free, unified = conversion_driver_free(device) if storage == "nvfp4" else (None, False)
     eligible: dict[str, tuple[str, str, torch.nn.Linear]] = {}
@@ -805,11 +802,8 @@ def _select_candidates(
         model_storage = model_weight.untyped_storage()._cdata
         model_start, model_end = _storage_bounds(model_weight)
         if any(
-            other_path != path
-            and (other_param == id(model_weight) or other_storage == model_storage)
-            and model_start < other_end
-            and other_start < model_end
-            for other_path, other_param, other_storage, other_start, other_end in model_weight_ranges
+            other_path != path and model_start < other_end and other_start < model_end
+            for other_path, other_start, other_end in model_weight_ranges.get(model_storage, ())
         ):
             record_skip("shared parameter storage")
             continue
