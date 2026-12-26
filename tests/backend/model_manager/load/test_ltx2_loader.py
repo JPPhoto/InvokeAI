@@ -19,6 +19,7 @@ import safetensors.torch
 import torch
 
 from invokeai.backend.ltx2 import component_configs as cc
+from invokeai.backend.ltx2.nvfp4_attention import NVFP4LTX2PerturbedAttnProcessor
 from invokeai.backend.model_manager.configs.default_settings import MainModelDefaultSettings
 from invokeai.backend.model_manager.configs.gemma4_encoder import Gemma4Encoder_Gemma4Encoder_LTX2_Config
 from invokeai.backend.model_manager.configs.ltx2_duration_head import LTX2DurationHead_Checkpoint_Config
@@ -201,6 +202,7 @@ def test_nvfp4_storage_packs_only_eligible_bf16_transformer_blocks(
     assert model.config.use_keyframes_abs_pos_embedding is not folder
     assert not any(t.is_meta for t in model.state_dict().values())
     block = model.transformer_blocks[0]
+    assert isinstance(block.attn1.processor, NVFP4LTX2PerturbedAttnProcessor)
     torch.testing.assert_close(block.scale_shift_table, sd[prefix + "transformer_blocks.0.scale_shift_table"].to(dtype))
     for layer in (block.attn1.to_q, block.attn2.to_out[0], block.ff.net[0].proj, block.ff.net[2]):
         assert isinstance(layer, NVFP4Linear)

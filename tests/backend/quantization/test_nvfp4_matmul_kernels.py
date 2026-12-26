@@ -27,6 +27,33 @@ def _global_scale_and_check():
     return importlib.import_module("invokeai.backend.quantization.nvfp4_matmul_kernels").global_scale_and_check
 
 
+def _group_global_scale_and_check():
+    return importlib.import_module("invokeai.backend.quantization.nvfp4_matmul_kernels").group_global_scale_and_check
+
+
+def _offset_factors(values: list[float], storage: torch.Tensor | None = None) -> tuple[torch.Tensor, ...]:
+    if storage is None:
+        storage = torch.tensor([91.0, *values, 0.0], dtype=torch.float32, device="cuda")
+    return tuple(storage[index + 1 : index + 2].view(()) for index in range(len(values)))
+
+
+def _assert_group_matches_scalar_checks(
+    minimum: torch.Tensor, maximum: torch.Tensor, factors: tuple[torch.Tensor, ...]
+):
+    def same_bits(left: torch.Tensor, right: torch.Tensor) -> bool:
+        return torch.equal(left.reshape(1).view(torch.uint8), right.reshape(1).view(torch.uint8))
+
+    expected_scale, expected_status = _global_scale_and_check()(minimum, maximum, factors[0])
+    for factor in factors[1:]:
+        scale, status = _global_scale_and_check()(minimum, maximum, factor)
+        assert same_bits(expected_scale, scale)
+        expected_status |= status
+
+    actual_scale, actual_status = _group_global_scale_and_check()(minimum, maximum, factors)
+    assert same_bits(actual_scale, expected_scale)
+    assert actual_status == expected_status
+
+
 def _reconstruct(packed: torch.Tensor, grid: torch.Tensor, g: torch.Tensor, rows: int, cols: int) -> torch.Tensor:
     codes = torch.empty((packed.shape[0], cols), dtype=torch.uint8, device=packed.device)
     codes[:, ::2] = packed >> 4
@@ -96,6 +123,87 @@ def test_fused_dynamic_scale_matches_eager_and_reports_invalid_source(source: fl
     expected = _nvfp4_global_scale(peak, _e4m3_values_on(x.device).flatten()[:127])
     assert torch.equal(g, expected)
     assert status == 0
+
+
+@pytest.mark.parametrize("count", [2, 3], ids=["pair", "triple"])
+def test_group_guard_matches_scalar_reference_order_and_offset_factor_tails(count: int) -> None:
+    x = torch.zeros((17, 64), dtype=torch.bfloat16, device="cuda")
+    x[0, 0] = -3.5
+    x[-1, -1] = float.fromhex("0x1.9ep-115")
+    minimum, maximum = torch.aminmax(x)
+    values = [0.75, 1.125, 1.375][:count]
+    storage = torch.tensor([91.0, *values, 0.0], dtype=torch.float32, device="cuda")
+    before = storage.clone()
+    factors = _offset_factors(values, storage)
+    assert len({factor.data_ptr() % 16 for factor in factors}) > 1
+
+    _assert_group_matches_scalar_checks(minimum, maximum, factors)
+    _assert_group_matches_scalar_checks(minimum, maximum, tuple(reversed(factors)))
+    assert len(factors) == count
+    assert [factor.item() for factor in factors] == values
+    assert torch.equal(storage, before)
+
+
+@pytest.mark.parametrize("count", [2, 3], ids=["pair", "triple"])
+def test_group_guard_rejects_each_invalid_factor_slot_and_recovers(count: int) -> None:
+    x = torch.ones((17, 64), dtype=torch.bfloat16, device="cuda")
+    minimum, maximum = torch.aminmax(x)
+    for invalid_slot in range(count):
+        values = [0.75, 1.0, 1.25][:count]
+        values[invalid_slot] = 2.0**-126
+        factors = _offset_factors(values)
+        _assert_group_matches_scalar_checks(minimum, maximum, factors)
+        _, status = _group_global_scale_and_check()(minimum, maximum, factors)
+        assert status == 4
+
+        for invalid in (0.0, float("nan")):
+            values[invalid_slot] = invalid
+            invalid_factors = _offset_factors(values)
+            _assert_group_matches_scalar_checks(minimum, maximum, invalid_factors)
+            _, invalid_status = _group_global_scale_and_check()(minimum, maximum, invalid_factors)
+            assert invalid_status & 6 == 6
+
+        values[invalid_slot] = 1.125
+        recovered = _offset_factors(values)
+        _assert_group_matches_scalar_checks(minimum, maximum, recovered)
+        _, status = _group_global_scale_and_check()(minimum, maximum, recovered)
+        assert status == 0
+
+
+def test_group_guard_rejects_lazy_negative_views_before_launch() -> None:
+    x = torch.ones((17, 64), dtype=torch.bfloat16, device="cuda")
+    minimum, maximum = torch.aminmax(x)
+    factors = _offset_factors([0.75, 1.0])
+    negative_minimum = torch._neg_view(minimum)
+    negative_factor_storage = torch.tensor([-0.75, -1.0], dtype=torch.float32, device="cuda")
+    negative_factor = torch._neg_view(negative_factor_storage)[0]
+    assert negative_minimum.is_neg() and negative_factor.is_neg()
+
+    with pytest.raises(ValueError, match="minimum and maximum"):
+        _group_global_scale_and_check()(negative_minimum, maximum, factors)
+    with pytest.raises(ValueError, match="factors must be scalar FP32"):
+        _group_global_scale_and_check()(minimum, maximum, (negative_factor, factors[1]))
+
+
+@pytest.mark.parametrize(
+    ("source_min", "source_max", "factor", "required_status"),
+    [
+        (0.0, 0.0, 2.0**-149, 4),
+        (-float(torch.finfo(torch.bfloat16).max), float(torch.finfo(torch.bfloat16).max), 2.0**127, 4),
+        (float("nan"), 1.0, 0.75, 1),
+        (-float("inf"), float("inf"), 0.75, 1),
+    ],
+    ids=["subnormal-product", "overflow-product", "nan-extremum", "infinite-extrema"],
+)
+def test_group_guard_matches_scalar_status_for_nonfinite_and_product_boundaries(
+    source_min: float, source_max: float, factor: float, required_status: int
+) -> None:
+    minimum = torch.tensor(source_min, dtype=torch.bfloat16, device="cuda")
+    maximum = torch.tensor(source_max, dtype=torch.bfloat16, device="cuda")
+    factors = _offset_factors([factor, 1.0, 1.25])
+    _assert_group_matches_scalar_checks(minimum, maximum, factors)
+    _, status = _group_global_scale_and_check()(minimum, maximum, factors)
+    assert status & required_status == required_status
 
 
 @pytest.mark.parametrize(

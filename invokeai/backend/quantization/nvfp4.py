@@ -318,6 +318,11 @@ class NVFP4Linear(DequantizingLinear):
         return f"in_features={self.in_features}, out_features={self.out_features}, nvfp4"
 
 
+# Canonical dispatch methods for consumers that must detect later wrappers or patches.
+NVFP4_LINEAR_FORWARD = NVFP4Linear.forward
+NVFP4_LINEAR_CALL = NVFP4Linear.__call__
+
+
 @dataclass(frozen=True)
 class NVFP4Payload:
     """One layer's packed tensors, as the checkpoint stores them.

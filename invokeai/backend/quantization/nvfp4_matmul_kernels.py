@@ -13,6 +13,53 @@ _FP32_MAX = 3.4028234663852886e38
 
 
 @triton.jit
+def _source_finite(minimum, maximum, FP32_MAX: tl.constexpr):
+    return (minimum == minimum) & (maximum == maximum) & (tl.abs(minimum) <= FP32_MAX) & (tl.abs(maximum) <= FP32_MAX)
+
+
+@triton.jit
+def _dynamic_scale(minimum, maximum, FP32_TINY: tl.constexpr, FP32_MAX: tl.constexpr):
+    source_finite = _source_finite(minimum, maximum, FP32_MAX)
+    peak = tl.maximum(tl.abs(minimum), tl.abs(maximum))
+    return tl.maximum(tl.div_rn(peak, 2688.0), FP32_TINY), source_finite
+
+
+@triton.jit
+def _common_scale_status(
+    global_scale,
+    source_finite,
+    DYNAMIC: tl.constexpr,
+    FP32_MAX: tl.constexpr,
+):
+    valid_activation_scale = (global_scale > 0.0) & (global_scale == global_scale) & (tl.abs(global_scale) <= FP32_MAX)
+    status = (~valid_activation_scale).to(tl.int32)
+    if DYNAMIC:
+        status = status | ((~source_finite).to(tl.int32))
+    else:
+        status = status | ((~source_finite).to(tl.int32) << 3)
+    return status
+
+
+@triton.jit
+def _factor_status(global_scale, weight_scale_2, FP32_TINY: tl.constexpr, FP32_MAX: tl.constexpr):
+    product = global_scale * weight_scale_2
+    valid_weight_scale = (
+        (weight_scale_2 > 0.0) & (weight_scale_2 == weight_scale_2) & (tl.abs(weight_scale_2) <= FP32_MAX)
+    )
+    valid_product = (product == product) & (tl.abs(product) <= FP32_MAX) & (tl.abs(product) >= FP32_TINY)
+    return ((~valid_weight_scale).to(tl.int32) << 1) | ((~valid_product).to(tl.int32) << 2)
+
+
+@triton.jit
+def _scale_status(
+    global_scale, weight_scale_2, source_finite, DYNAMIC: tl.constexpr, FP32_TINY: tl.constexpr, FP32_MAX: tl.constexpr
+):
+    return _common_scale_status(global_scale, source_finite, DYNAMIC, FP32_MAX) | _factor_status(
+        global_scale, weight_scale_2, FP32_TINY, FP32_MAX
+    )
+
+
+@triton.jit
 def _scale_and_check_kernel(
     MINIMUM,
     MAXIMUM,
@@ -26,34 +73,45 @@ def _scale_and_check_kernel(
 ):
     minimum = tl.load(MINIMUM).to(tl.float32)
     maximum = tl.load(MAXIMUM).to(tl.float32)
-    source_finite = (
-        (minimum == minimum) & (maximum == maximum) & (tl.abs(minimum) <= FP32_MAX) & (tl.abs(maximum) <= FP32_MAX)
-    )
     if DYNAMIC:
-        peak = tl.maximum(tl.abs(minimum), tl.abs(maximum))
-        global_scale = tl.maximum(tl.div_rn(peak, 2688.0), FP32_TINY)
+        global_scale, source_finite = _dynamic_scale(minimum, maximum, FP32_TINY, FP32_MAX)
     else:
+        source_finite = _source_finite(minimum, maximum, FP32_MAX)
         global_scale = tl.load(INPUT_SCALE).to(tl.float32)
 
     weight_scale_2 = tl.load(WEIGHT_SCALE_2).to(tl.float32)
-    product = global_scale * weight_scale_2
-    valid_activation_scale = (global_scale > 0.0) & (global_scale == global_scale) & (tl.abs(global_scale) <= FP32_MAX)
-    valid_weight_scale = (
-        (weight_scale_2 > 0.0) & (weight_scale_2 == weight_scale_2) & (tl.abs(weight_scale_2) <= FP32_MAX)
-    )
-    valid_product = (product == product) & (tl.abs(product) <= FP32_MAX) & (tl.abs(product) >= FP32_TINY)
-    status = (
-        (~valid_activation_scale).to(tl.int32)
-        | ((~valid_weight_scale).to(tl.int32) << 1)
-        | ((~valid_product).to(tl.int32) << 2)
-    )
-    if DYNAMIC:
-        status = status | ((~source_finite).to(tl.int32))
-    else:
-        status = status | ((~source_finite).to(tl.int32) << 3)
+    status = _scale_status(global_scale, weight_scale_2, source_finite, DYNAMIC, FP32_TINY, FP32_MAX)
     if DYNAMIC:
         tl.store(GLOBAL_SCALE, global_scale)
     tl.store(STATUS, status)
+
+
+@triton.jit
+def _group_scale_and_check_kernel(
+    MINIMUM,
+    MAXIMUM,
+    FACTOR_0,
+    FACTOR_1,
+    FACTOR_2,
+    GLOBAL_SCALE,
+    STATUS,
+    COUNT: tl.constexpr,
+    FP32_TINY: tl.constexpr,
+    FP32_MAX: tl.constexpr,
+):
+    minimum = tl.load(MINIMUM).to(tl.float32)
+    maximum = tl.load(MAXIMUM).to(tl.float32)
+    global_scale, source_finite = _dynamic_scale(minimum, maximum, FP32_TINY, FP32_MAX)
+    factor_0 = tl.load(FACTOR_0).to(tl.float32)
+    factor_1 = tl.load(FACTOR_1).to(tl.float32)
+    combined_status = _common_scale_status(global_scale, source_finite, True, FP32_MAX)
+    combined_status = combined_status | _factor_status(global_scale, factor_0, FP32_TINY, FP32_MAX)
+    combined_status = combined_status | _factor_status(global_scale, factor_1, FP32_TINY, FP32_MAX)
+    if COUNT == 3:
+        factor_2 = tl.load(FACTOR_2).to(tl.float32)
+        combined_status = combined_status | _factor_status(global_scale, factor_2, FP32_TINY, FP32_MAX)
+    tl.store(GLOBAL_SCALE, global_scale)
+    tl.store(STATUS, combined_status)
 
 
 def global_scale_and_check(
@@ -82,6 +140,53 @@ def global_scale_and_check(
             global_scale,
             status,
             dynamic,
+            _FP32_TINY,
+            _FP32_MAX,
+            num_warps=1,
+            enable_fp_fusion=False,
+        )
+    return global_scale, int(status.item())
+
+
+def group_global_scale_and_check(
+    minimum: torch.Tensor,
+    maximum: torch.Tensor,
+    factors: tuple[torch.Tensor, ...],
+) -> tuple[torch.Tensor, int]:
+    """Derive one dynamic scale and OR 2 or 3 FP32 factor statuses with one Triton launch/read."""
+    if not isinstance(factors, tuple) or len(factors) not in (2, 3):
+        raise ValueError("factors must be a tuple of two or three scalar FP32 tensors")
+    if (
+        minimum.device.type != "cuda"
+        or maximum.device != minimum.device
+        or minimum.numel() != 1
+        or maximum.numel() != 1
+        or minimum.is_neg()
+        or maximum.is_neg()
+    ):
+        raise ValueError("minimum and maximum must be scalar tensors on the same CUDA device")
+    for factor in factors:
+        if (
+            factor.device != minimum.device
+            or factor.dtype is not torch.float32
+            or factor.numel() != 1
+            or factor.is_neg()
+        ):
+            raise ValueError("factors must be scalar FP32 tensors on the extrema device")
+
+    global_scale = torch.empty((), dtype=torch.float32, device=minimum.device)
+    status = torch.empty((), dtype=torch.int32, device=minimum.device)
+    factor_2 = factors[2] if len(factors) == 3 else factors[0]
+    with torch.cuda.device(minimum.device):
+        _group_scale_and_check_kernel[(1,)](
+            minimum,
+            maximum,
+            factors[0],
+            factors[1],
+            factor_2,
+            global_scale,
+            status,
+            len(factors),
             _FP32_TINY,
             _FP32_MAX,
             num_warps=1,

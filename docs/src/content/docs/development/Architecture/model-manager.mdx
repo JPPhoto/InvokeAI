@@ -55,6 +55,8 @@ On eligible dense checkpoints, loading inspects metadata first and reads one sou
 
 The first load builds and caches converted in-memory weights, so cold loading takes additional work. Changing a load-affecting record setting invalidates cached model instances and fences invocation outputs. Late results from the previous settings cannot be reused. Quantization and native arithmetic can change image results, so review outputs at the same seed.
 
+On the qualified native path, compatible resident LTX-2 projections share one dynamically scaled input pack per row chunk within an attention call. Invoke keeps the original chunk boundaries, checks every scale product before multiplying, and falls back to individual projections for incompatible groups. No activation cache persists across calls.
+
 ### ModelConfigBase
 
 All model metadata classes inherit from this pydantic class. it provides the following fields:

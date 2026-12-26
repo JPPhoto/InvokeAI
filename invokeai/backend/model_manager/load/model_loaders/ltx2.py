@@ -775,6 +775,11 @@ class _LTX2ComponentLoading:
                 )
             )
 
+        if installed.nvfp4_packed:
+            from invokeai.backend.ltx2.nvfp4_attention import install_nvfp4_attention_processors
+
+            install_nvfp4_attention_processors(model)
+
         if not installed.int8_layers and not installed.nvfp4_marked:
             model = self._apply_fp8_layerwise_casting(model, config, SubModelType.Transformer)
         return model

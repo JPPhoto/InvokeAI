@@ -22,6 +22,97 @@ _GB10 = ("NVIDIA GB10", "580.178.04")
 _N1X = ("NVIDIA RTX Spark N1X (6144-core Blackwell RTX GPU)", "621.47")
 
 
+@functools.cache
+def _fast_dispatch_build_family() -> bool:
+    """Cache the process-static build gate used only to select the lower-overhead stream check."""
+    return is_windows_n1x_build() or is_linux_gb10_build()
+
+
+def _stock_stream_helper(function: object, expected_name: str, c_api_name: str) -> object | None:
+    code = getattr(function, "__code__", None)
+    if (
+        getattr(function, "__module__", None) == "torch.cuda"
+        and getattr(function, "__name__", None) == expected_name
+        and code is not None
+        and c_api_name in code.co_names
+    ):
+        return function
+    return None
+
+
+_STOCK_CURRENT_STREAM = _stock_stream_helper(
+    getattr(torch.cuda, "current_stream", None), "current_stream", "_cuda_getCurrentStream"
+)
+_STOCK_DEFAULT_STREAM = _stock_stream_helper(
+    getattr(torch.cuda, "default_stream", None), "default_stream", "_cuda_getDefaultStream"
+)
+
+
+def _stock_scaled_mm_adapter(function: object) -> object | None:
+    code = getattr(function, "__code__", None)
+    if (
+        getattr(function, "__module__", None) == "torch.nn.functional"
+        and getattr(function, "__name__", None) == "scaled_mm"
+        and code is not None
+        and "_scaled_mm_v2" in code.co_names
+        and "_enum_list_as_int_list" in code.co_names
+    ):
+        return function
+    return None
+
+
+_STOCK_SCALED_MM = _stock_scaled_mm_adapter(getattr(torch.nn.functional, "scaled_mm", None))
+
+
+def _current_default_stream_records(device: torch.device) -> tuple[tuple, tuple] | None:
+    """Read the same live C stream records as torch's public wrappers, without allocating Stream objects."""
+    cuda = torch.cuda
+    get_current = getattr(torch._C, "_cuda_getCurrentStream", None)
+    get_default = getattr(torch._C, "_cuda_getDefaultStream", None)
+    get_device_index = getattr(cuda, "_get_device_index", None)
+    lazy_init = getattr(cuda, "_lazy_init", None)
+    if not all(callable(item) for item in (get_current, get_default, get_device_index, lazy_init)):
+        return None
+    if _STOCK_CURRENT_STREAM is None or getattr(cuda, "current_stream", None) is not _STOCK_CURRENT_STREAM:
+        return None
+    if _STOCK_DEFAULT_STREAM is None or getattr(cuda, "default_stream", None) is not _STOCK_DEFAULT_STREAM:
+        return None
+    try:
+        lazy_init()
+        device_index = get_device_index(device, optional=True)
+        return get_current(device_index), get_default(device_index)
+    except (AttributeError, TypeError):
+        # An alternate torch binding may expose a differently shaped private API. The public
+        # stream wrappers remain the compatibility path and retain the original fail-closed check.
+        return None
+
+
+@functools.cache
+def _scaled_mm_v2_recipe_values() -> tuple[list[int], list[int]] | None:
+    """Preconvert the static enum recipe; no operator callable or device state is cached."""
+    functional = torch.nn.functional
+    scaling = getattr(functional, "ScalingType", None)
+    swizzle = getattr(functional, "SwizzleType", None)
+    try:
+        return (
+            [scaling.BlockWise1x16.value, scaling.TensorWise.value],
+            [swizzle.SWIZZLE_32_4_4.value, swizzle.NO_SWIZZLE.value],
+        )
+    except AttributeError:
+        return None
+
+
+def _scaled_mm_v2_recipe() -> tuple[list[int], list[int]] | None:
+    """Whether direct v2 dispatch is equivalent to the current unwrapped torch functional adapter."""
+    if not _fast_dispatch_build_family():
+        return None
+    functional = torch.nn.functional
+    adapter = getattr(functional, "scaled_mm", None)
+    if _STOCK_SCALED_MM is None or adapter is not _STOCK_SCALED_MM:
+        return None
+    return _scaled_mm_v2_recipe_values()
+
+
 def safe_nvfp4_execution_context() -> bool:
     """The build gate alone. Each launch must also check the device, dtype and current stream."""
     return is_windows_n1x_build() or is_linux_gb10_build()
@@ -65,6 +156,10 @@ def _execution_mode(device: torch.device) -> str:
     if torch.cuda.device_count() != 1:
         return "native NVFP4 requires one visible GPU, multi-device execution is unqualified"
     # All admitted launches, including probes, must enqueue on the same ordered device stream.
+    if _fast_dispatch_build_family():
+        records = _current_default_stream_records(device)
+        if records is not None:
+            return _SERIAL if records[0] == records[1] else "non-default stream execution is unqualified"
     if torch.cuda.current_stream(device) != torch.cuda.default_stream(device):
         return "non-default stream execution is unqualified"
     return _SERIAL

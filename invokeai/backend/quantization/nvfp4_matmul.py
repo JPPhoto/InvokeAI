@@ -125,6 +125,7 @@ _fused_pack_health = TritonKernelHealth()
 _fused_variant_locks: dict[tuple, threading.Event] = {}
 _fused_variant_locks_guard = threading.Lock()
 _fused_missing_logged: set[torch.device] = set()
+_group_guard_health = TritonKernelHealth()
 
 
 def _check_global_scale_pair(activation_scale: torch.Tensor, weight_scale_2: torch.Tensor) -> None:
@@ -409,6 +410,14 @@ def _is_recoverable_fused_error(error: Exception) -> bool:
     return False
 
 
+def _record_group_guard_failure(health_key: tuple[torch.device, int], error: Exception) -> None:
+    if _group_guard_health.record_failure(health_key, error) is FailureOutcome.RETIRED:
+        logger.warning(
+            f"nvfp4 grouped scale guard failed for {health_key} ({error}); that grouped path is disabled "
+            "until restart. Using individual projections."
+        )
+
+
 def _log_fused_unavailable_once(device: torch.device, reason: str) -> None:
     with _lock:
         if device in _fused_missing_logged:
@@ -417,7 +426,12 @@ def _log_fused_unavailable_once(device: torch.device, reason: str) -> None:
     logger.info(f"nvfp4 fused activation packing is unavailable on {device}: {reason}. Using eager packing.")
 
 
-def _run_fused_kernel(device: torch.device, run: Callable[[], _FusedResult]) -> _FusedResult:
+def _run_fused_kernel(
+    device: torch.device,
+    run: Callable[[], _FusedResult],
+    *,
+    group_guard_key: tuple[torch.device, int] | None = None,
+) -> _FusedResult:
     """Retry only the same narrow Triton failures handled by the fused activation packer."""
     try:
         return run()
@@ -426,7 +440,10 @@ def _run_fused_kernel(device: torch.device, run: Callable[[], _FusedResult]) -> 
             raise
         if not ((isinstance(exc, OSError) and _is_triton_cache_error(exc)) or _is_recoverable_fused_error(exc)):
             raise
-        _record_fused_failure(device, exc)
+        if group_guard_key is None:
+            _record_fused_failure(device, exc)
+        else:
+            _record_group_guard_failure(group_guard_key, exc)
         raise _RetryWithEager from None
 
 
@@ -488,19 +505,38 @@ def _scaled_mm(
     dtype: torch.dtype,
 ) -> torch.Tensor:
     """Raw two-level recipe shared with the isolated qualification probe. Caller owns all guards."""
-    from torch.nn.functional import ScalingType, SwizzleType, scaled_mm
+    recipe = caps._scaled_mm_v2_recipe()
+    raw_scaled_mm = getattr(torch, "_scaled_mm_v2", None)
+    if recipe is None or not callable(raw_scaled_mm):
+        from torch.nn.functional import ScalingType, SwizzleType, scaled_mm
 
-    return scaled_mm(
+        return scaled_mm(
+            packed.view(torch.float4_e2m1fn_x2),
+            weight.view(torch.float4_e2m1fn_x2).t(),
+            [grid.view(torch.float8_e4m3fn), g.reshape(1)],
+            [ScalingType.BlockWise1x16, ScalingType.TensorWise],
+            [weight_scale.view(torch.float8_e4m3fn), weight_scale_2.float().reshape(1)],
+            [ScalingType.BlockWise1x16, ScalingType.TensorWise],
+            swizzle_a=[SwizzleType.SWIZZLE_32_4_4, SwizzleType.NO_SWIZZLE],
+            swizzle_b=[SwizzleType.SWIZZLE_32_4_4, SwizzleType.NO_SWIZZLE],
+            bias=bias,
+            output_dtype=dtype,
+        )
+
+    scale_recipe, swizzle_recipe = recipe
+    return raw_scaled_mm(
         packed.view(torch.float4_e2m1fn_x2),
         weight.view(torch.float4_e2m1fn_x2).t(),
         [grid.view(torch.float8_e4m3fn), g.reshape(1)],
-        [ScalingType.BlockWise1x16, ScalingType.TensorWise],
+        scale_recipe,
+        swizzle_recipe,
         [weight_scale.view(torch.float8_e4m3fn), weight_scale_2.float().reshape(1)],
-        [ScalingType.BlockWise1x16, ScalingType.TensorWise],
-        swizzle_a=[SwizzleType.SWIZZLE_32_4_4, SwizzleType.NO_SWIZZLE],
-        swizzle_b=[SwizzleType.SWIZZLE_32_4_4, SwizzleType.NO_SWIZZLE],
-        bias=bias,
-        output_dtype=dtype,
+        scale_recipe,
+        swizzle_recipe,
+        bias,
+        dtype,
+        (),
+        False,
     )
 
 
@@ -706,3 +742,331 @@ def nvfp4_native_linear(
             return result
         break
     return fallback(x)
+
+
+def _projection_group_layout(x: torch.Tensor, modules: tuple[torch.nn.Module, ...]) -> tuple[int, int] | None:
+    """Return ``(n, k)`` only for the exact resident NVFP4 projection contract."""
+    if not isinstance(modules, tuple) or len(modules) not in (2, 3):
+        return None
+    if (
+        x.device.type != "cuda"
+        or torch.version.hip is not None
+        or x.layout != torch.strided
+        or x.dtype is not torch.bfloat16
+        or x.ndim < 2
+        or not x.numel()
+        or x.is_neg()
+        or not x.is_contiguous()
+    ):
+        return None
+
+    from invokeai.backend.model_manager.load.model_cache.torch_module_autocast.custom_modules.custom_dequantizing_linear import (
+        CustomNVFP4Linear,
+    )
+    from invokeai.backend.quantization.nvfp4 import NVFP4Linear
+
+    if any(type(module) not in (NVFP4Linear, CustomNVFP4Linear) for module in modules):
+        return None
+    if len({id(module) for module in modules}) != len(modules):
+        return None
+
+    k = x.shape[-1]
+    n = modules[0].out_features
+    if k % 64 or any(module.in_features != k or module.out_features != n for module in modules):
+        return None
+
+    module_api = torch.nn.modules.module
+    if any(
+        getattr(module_api, name, None)
+        for name in (
+            "_global_forward_hooks",
+            "_global_forward_pre_hooks",
+            "_global_backward_hooks",
+            "_global_backward_pre_hooks",
+        )
+    ):
+        return None
+
+    for module in modules:
+        if (
+            "forward" in module.__dict__
+            or any(
+                getattr(module, name, None)
+                for name in (
+                    "_forward_hooks",
+                    "_forward_pre_hooks",
+                    "_backward_hooks",
+                    "_backward_pre_hooks",
+                )
+            )
+            or (type(module) is CustomNVFP4Linear and getattr(module, "_patches_and_weights", ()))
+            or module.native_ineligibility_reason is not None
+            or module.full_precision_matmul
+            or getattr(module, "input_scale", None) is not None
+            or any(parameter is not None for parameter in module.parameters(recurse=False))
+        ):
+            return None
+
+        weight, weight_scale, weight_scale_2, bias = (
+            module.weight,
+            module.weight_scale,
+            module.weight_scale_2,
+            module.bias,
+        )
+        tensors = (weight, weight_scale, weight_scale_2, bias)
+        if any(tensor is not None and tensor.device != x.device for tensor in tensors):
+            return None
+        if any(tensor is not None and (not tensor.is_contiguous() or tensor.is_neg()) for tensor in tensors):
+            return None
+        if (
+            weight.dtype is not torch.uint8
+            or tuple(weight.shape) != (n, k // 2)
+            or weight_scale.dtype is not torch.uint8
+            or tuple(weight_scale.shape) != (n, k // 16)
+            or weight_scale_2.dtype is not torch.float32
+            or weight_scale_2.numel() != 1
+            or (bias is not None and (bias.dtype is not torch.bfloat16 or tuple(bias.shape) != (n,)))
+        ):
+            return None
+    return n, k
+
+
+def _group_guard_key(context: caps._CapabilityKey, x: torch.Tensor, factors: tuple[torch.Tensor, ...]) -> tuple:
+    factor_layouts = []
+    for factor in factors:
+        factor_layouts.append((tuple(factor.shape), tuple(factor.stride()), factor.dtype, factor.data_ptr() % 16))
+    return (
+        "group_global_scale_and_check",
+        context,
+        len(factors),
+        tuple(x.shape),
+        tuple(x.stride()),
+        x.dtype,
+        x.data_ptr() % 16,
+        tuple(factor_layouts),
+    )
+
+
+def _same_fp32_bits(left: torch.Tensor, right: torch.Tensor) -> bool:
+    return (
+        left.device == right.device
+        and left.dtype is torch.float32
+        and right.dtype is torch.float32
+        and left.numel() == right.numel() == 1
+        and torch.equal(left.reshape(1).view(torch.uint8), right.reshape(1).view(torch.uint8))
+    )
+
+
+def _group_guard_matches_oracle(
+    kernels: ModuleType,
+    context: caps._CapabilityKey,
+    minimum: torch.Tensor,
+    maximum: torch.Tensor,
+    factors: tuple[torch.Tensor, ...],
+    global_scale: torch.Tensor,
+    status: int,
+) -> bool:
+    """Check the grouped scalar against every existing production factor guard."""
+    expected_scale: torch.Tensor | None = None
+    expected_status = 0
+    for factor in factors:
+        if not _group_guard_launch_ready(context):
+            raise _ContextChanged
+        scale, factor_status = _run_fused_kernel(
+            minimum.device,
+            lambda factor=factor: kernels.global_scale_and_check(minimum, maximum, factor),
+        )
+        if expected_scale is None:
+            expected_scale = scale
+        elif not _same_fp32_bits(expected_scale, scale):
+            return False
+        expected_status |= factor_status
+    return expected_scale is not None and _same_fp32_bits(global_scale, expected_scale) and status == expected_status
+
+
+def _group_guard_launch_ready(context: caps._CapabilityKey) -> bool:
+    return (
+        is_nvfp4_compute_enabled() and not _fused_pack_health.is_retired(context.device) and caps.check_launch(context)
+    )
+
+
+def try_nvfp4_projections(x: torch.Tensor, modules: tuple[torch.nn.Module, ...]) -> tuple[torch.Tensor, ...] | None:
+    """Try 2 or 3 resident dynamic NVFP4 projections over the same activation.
+
+    Returns outputs in module order, or ``None`` before exposing any partial result. The caller then
+    invokes its original projections. Existing compute qualification, grouped scale status, fused
+    pack checks, per-matmul health validation and eager/decode fallback ownership remain in force.
+    """
+    layout = _projection_group_layout(x, modules)
+    if layout is None:
+        return None
+    n, k = layout
+    context = _qualified_context(x, k)
+    if context is None:
+        return None
+
+    activation = x.view(-1, k)
+    if not _fused_activation_supported(activation):
+        return None
+    factors = tuple(module.weight_scale_2 for module in modules)
+    guard_health_key = (x.device, len(factors))
+    if _group_guard_health.is_retired(guard_health_key):
+        return None
+    kernels = _select_fused_kernels(activation, None)
+    if kernels is None or not callable(getattr(kernels, "group_global_scale_and_check", None)):
+        return None
+    if _fused_pack_health.is_retired(x.device):
+        return None
+    guard_key = _group_guard_key(context, x, factors)
+
+    try:
+        with _fused_first_use(guard_key) as validate_group_guard:
+            # A waiter rechecks after the owner's result is published, before it can launch again.
+            if _group_guard_health.is_retired(guard_health_key):
+                raise _RetryWithEager
+            minimum, maximum = torch.aminmax(activation)
+            if not _group_guard_launch_ready(context):
+                raise _ContextChanged
+            global_scale, status = _run_fused_kernel(
+                x.device,
+                lambda: kernels.group_global_scale_and_check(minimum, maximum, factors),
+                group_guard_key=guard_health_key,
+            )
+            if validate_group_guard and not _group_guard_matches_oracle(
+                kernels, context, minimum, maximum, factors, global_scale, status
+            ):
+                _record_group_guard_failure(
+                    guard_health_key,
+                    RuntimeError("group scale or OR status differs from production scalar checks"),
+                )
+                raise _RetryWithEager
+            if _group_guard_health.is_retired(guard_health_key):
+                raise _RetryWithEager
+            _group_guard_health.record_success(guard_health_key)
+    except _RetryWithEager:
+        health.matmul_health.count_fallback("fused_packing")
+        return None
+    except _ContextChanged:
+        health.matmul_health.count_fallback("execution_mode")
+        return None
+
+    if status != 0:
+        return None
+
+    chunk_rows = nvfp4_chunk_rows(n, k, fused=True)
+    if not chunk_rows:
+        return None
+
+    operands = tuple(
+        (
+            cast_to_device(module.weight, x.device),
+            cast_to_device(module.weight_scale, x.device).view(torch.uint8),
+            cast_to_device(module.weight_scale_2, x.device).float().reshape(()),
+            module.bias,
+        )
+        for module in modules
+    )
+    rows = activation.shape[0]
+    outputs: list[torch.Tensor | None] = [None] * len(modules)
+    global_checked = [False] * len(modules)
+
+    try:
+        for start in range(0, rows, chunk_rows):
+            stop = min(start + chunk_rows, rows)
+            chunk = activation[start:stop]
+            packed, grid = _pack_fused(kernels, chunk, global_scale, context, False)
+            for index, (weight, weight_scale, weight_scale_2, bias) in enumerate(operands):
+
+                def launch(
+                    packed=packed,
+                    grid=grid,
+                    weight=weight,
+                    weight_scale=weight_scale,
+                    weight_scale_2=weight_scale_2,
+                    bias=bias,
+                ) -> torch.Tensor:
+                    if not caps.check_launch(context):
+                        raise _ContextChanged
+                    if _fused_pack_health.is_retired(x.device):
+                        raise _RetryWithEager
+                    return _scaled_mm(
+                        packed,
+                        grid,
+                        global_scale,
+                        weight,
+                        weight_scale,
+                        weight_scale_2,
+                        bias,
+                        x.dtype,
+                    )
+
+                def validate(
+                    result: torch.Tensor,
+                    packed=packed,
+                    grid=grid,
+                    chunk=chunk,
+                    weight=weight,
+                    weight_scale=weight_scale,
+                    weight_scale_2=weight_scale_2,
+                    bias=bias,
+                    module_index=index,
+                ) -> None:
+                    try:
+                        if not global_checked[module_index]:
+                            validation.validate_nvfp4_global_scale(x=x, g=global_scale, input_scale=None)
+                            global_checked[module_index] = True
+                        validation.validate_nvfp4_result(
+                            x=chunk,
+                            packed=packed,
+                            grid=grid,
+                            g=global_scale,
+                            weight=weight,
+                            weight_scale=weight_scale,
+                            weight_scale_2=weight_scale_2,
+                            bias=bias,
+                            result=result,
+                        )
+                    except validation.NVFP4PackingError as error:
+                        _record_fused_failure(x.device, error)
+                        raise _RetryWithEager from None
+
+                key = health.variant_key(
+                    context,
+                    original_input=x,
+                    x=chunk,
+                    packed=packed,
+                    grid=grid,
+                    g=global_scale,
+                    weight=weight,
+                    weight_scale=weight_scale,
+                    weight_scale_2=weight_scale_2,
+                    bias=bias,
+                    calibrated=False,
+                    fused=True,
+                )
+                result = health.matmul_health.run(key, launch=launch, validate=validate)
+                if result is None:
+                    return None
+                if rows > chunk_rows:
+                    if outputs[index] is None:
+                        outputs[index] = x.new_empty((rows, n))
+                    outputs[index][start:stop].copy_(result[: stop - start])
+                else:
+                    outputs[index] = result[: stop - start]
+                del result, launch, validate, key
+
+            # Closures retain this chunk's pack. Drop them before the next pack can allocate.
+            del packed, grid, chunk
+    except _ContextChanged:
+        health.matmul_health.count_fallback("execution_mode")
+        return None
+    except _RetryWithEager:
+        health.matmul_health.count_fallback("fused_packing")
+        return None
+
+    _fused_pack_health.record_success(x.device)
+    if _fused_pack_health.first_use(x.device):
+        logger.info(f"Fused NVFP4 activation packing is active for grouped projections on {x.device}.")
+    if any(output is None for output in outputs):
+        return None
+    return tuple(output.view(*x.shape[:-1], n) for output in outputs if output is not None)

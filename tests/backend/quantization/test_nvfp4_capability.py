@@ -14,14 +14,21 @@ from invokeai.backend.quantization.nvfp4 import dequantize_nvfp4_weight
 from invokeai.backend.quantization.torch_builds import is_windows_n1x_build
 from invokeai.backend.util import nvml
 
+_fast_dispatch_build_family_cache = caps._fast_dispatch_build_family
+_scaled_mm_v2_recipe_values_cache = caps._scaled_mm_v2_recipe_values
+
 
 @pytest.fixture(autouse=True)
 def isolation(monkeypatch, caplog):
     monkeypatch.setattr(caps, "_capability", {})
     caplog.set_level(logging.INFO, logger=caps.__name__)
     caps._device_identity.cache_clear()
+    _fast_dispatch_build_family_cache.cache_clear()
+    _scaled_mm_v2_recipe_values_cache.cache_clear()
     yield
     caps._device_identity.cache_clear()
+    _fast_dispatch_build_family_cache.cache_clear()
+    _scaled_mm_v2_recipe_values_cache.cache_clear()
 
 
 @pytest.fixture
@@ -237,6 +244,60 @@ def test_context_is_checked_again_on_warm_calls_and_before_launch(hardware, prob
     assert probes == [key]
     monkeypatch.setattr(torch, "__version__", "2.13.0+cu130")
     assert not caps.check_launch(key)
+
+
+def test_qualified_fast_stream_records_are_read_live_each_time(monkeypatch, hardware):
+    current_default = [(0, 0, 1), (0, 0, 1)]
+    monkeypatch.setattr(caps, "_current_default_stream_records", lambda device: tuple(current_default))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: pytest.fail("used public stream wrapper"))
+    monkeypatch.setattr(torch.cuda, "default_stream", lambda device: pytest.fail("used public stream wrapper"))
+
+    assert caps._execution_mode(torch.device("cuda:0")) == caps._SERIAL
+    current_default[0] = (3, 0, 1)
+    assert caps._execution_mode(torch.device("cuda:0")) == "non-default stream execution is unqualified"
+
+
+def test_stream_record_helper_uses_live_c_records_for_indexed_device(monkeypatch):
+    calls = []
+
+    def current_helper(device):
+        return device
+
+    def default_helper(device):
+        return device
+
+    current_helper.__module__ = default_helper.__module__ = "torch.cuda"
+    current_helper.__name__ = "current_stream"
+    default_helper.__name__ = "default_stream"
+    monkeypatch.setattr(caps, "_STOCK_CURRENT_STREAM", current_helper)
+    monkeypatch.setattr(caps, "_STOCK_DEFAULT_STREAM", default_helper)
+    monkeypatch.setattr(torch.cuda, "current_stream", current_helper)
+    monkeypatch.setattr(torch.cuda, "default_stream", default_helper)
+    monkeypatch.setattr(torch.cuda, "_lazy_init", lambda: calls.append("initialized"), raising=False)
+    monkeypatch.setattr(
+        torch.cuda,
+        "_get_device_index",
+        lambda device, optional: (calls.append(("index", device, optional)) or device.index),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        torch._C,
+        "_cuda_getCurrentStream",
+        lambda index: (calls.append(("current", index)) or (7, index, 1)),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        torch._C,
+        "_cuda_getDefaultStream",
+        lambda index: (calls.append(("default", index)) or (0, index, 1)),
+        raising=False,
+    )
+
+    assert caps._current_default_stream_records(torch.device("cuda:3")) == ((7, 3, 1), (0, 3, 1))
+    assert "initialized" in calls
+    assert ("index", torch.device("cuda:3"), True) in calls
+    assert ("current", 3) in calls
+    assert ("default", 3) in calls
 
 
 @pytest.mark.parametrize("error", [caps._ProbeNotReady("busy"), caps._ProbeUnsupported("unsupported")])
