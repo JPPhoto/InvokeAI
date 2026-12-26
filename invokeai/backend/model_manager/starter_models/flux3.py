@@ -88,7 +88,8 @@ _INT8_NOTE = (
 )
 _NVFP4_NOTE = (
     "By default, its 4-bit weights are decoded each step. NVFP4 Compute can use native FP4 matmuls when enabled and "
-    "supported by your runtime."
+    "supported by your runtime. For an authorization error on a starter URL, add a matching remote_api_tokens rule to "
+    "invokeai.yaml and restart InvokeAI."
 )
 
 flux3_klein_int8 = StarterModel(

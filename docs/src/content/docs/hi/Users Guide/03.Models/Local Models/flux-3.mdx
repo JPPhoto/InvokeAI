@@ -22,8 +22,8 @@ Generate पैनल header के ↺ मेनू में **Apply model def
 
 दोनों checkpoints, **FLUX Kommunity License v1.0** के तहत रिलीज़ किए गए हैं: गैर-व्यावसायिक उपयोग, या US$5M से कम सालाना राजस्व वाली
 कंपनियों के लिए व्यावसायिक उपयोग। Black Forest Labs की repositories gated हैं:
-model के HuggingFace पेज पर license स्वीकार करें और Model Manager में **API Keys** के नीचे अपना HuggingFace token जोड़ें। GGUF
-कॉपियाँ gated नहीं हैं, लेकिन वही license लागू होता है।
+model के HuggingFace पेज पर license स्वीकार करें। Repository installs के लिए Model Manager के **API Keys** में HuggingFace token जोड़ें। Comfy-Org की gated
+NVFP4 starter files के लिए नीचे दिखाई गई matching `remote_api_tokens` rule चाहिए। GGUF कॉपियाँ gated नहीं हैं, लेकिन वही license लागू होता है।
 
 यह एक सारांश है, कानूनी सलाह नहीं। किसी model का व्यावसायिक उपयोग करने से पहले model के HuggingFace पेज पर पूरा
 license पढ़ें।
@@ -107,13 +107,22 @@ Klein फ़ाइल पूरी लोड की गई थी, और Klein 
 - Klein: `https://huggingface.co/black-forest-labs/flux-3-image-klein/resolve/337337621b8526e120f2275d250242f4a6bedd75/variants/fp8r/model.safetensors`
 - Klein Base: `https://huggingface.co/black-forest-labs/flux-3-image-klein-base/resolve/3f7fa5ee22ca1d5a5cc095ac7cc96e6a173b4c86/variants/fp8r/model.safetensors`
 
-हर Black Forest Labs repository की तरह, इन्हें भी आपका HuggingFace token चाहिए। nvfp4 के लिए, `variants/nvfp4/` के बजाय
-Comfy-Org starter model को प्राथमिकता दें: InvokeAI, Black Forest Labs की फ़ाइल को लोड करते समय ठीक Comfy-Org के bytes में बदलता है, जो
-हर लोड पर weights के ऊपर एक अतिरिक्त pass है।
+Comfy-Org के NVFP4 starter models, gated file URL इस्तेमाल करते हैं। `invokeai.yaml` में मेल खाती `remote_api_tokens` rule जोड़ें और फिर InvokeAI restart करें।
+**API Keys** के नीचे दिया token repository installs के लिए है। यह rule access को Comfy-Org के FLUX.3 repository के HTTPS URLs तक सीमित रखता है।
+
+```yaml
+remote_api_tokens:
+  - url_regex: '^https://huggingface\.co/black-forest-labs/flux-3-image-klein-comfy/resolve/'
+    token: your_huggingface_token
+```
+
+NVFP4 के लिए, `variants/nvfp4/` के बजाय Comfy-Org starter model चुनें। InvokeAI, Black Forest Labs की फ़ाइल को लोड करते समय ठीक Comfy-Org के bytes में बदलता है,
+जो हर लोड पर weights के ऊपर एक अतिरिक्त pass है।
 
 - **int8** अपने quantized layers को हर GPU पर int8 में रखता है और उन्हें हर step पर decode करता है। RTX 30-series या
   नए GPU पर, [int8 Compute](/configuration/optimization/int8-compute/) इसके बजाय उन्हें int8 में गुणा करता है।
-- [**nvfp4**](/users-guide/models/model-format-support/#main-models), 43 में से 33 transformer blocks को 4 bits में रखता है और उन्हें डिफ़ॉल्ट रूप से हर GPU पर हर step पर decode करता है।
+- [**nvfp4**](/users-guide/models/model-format-support/#main-models), 43 में से 33 transformer blocks को 4 bits में रखता है और उन्हें डिफ़ॉल्ट रूप से हर step पर decode करता है।
+  [NVFP4 Compute](/configuration/optimization/nvfp4-compute/) enabled होने और runtime support करने पर native FP4 matmuls चला सकता है।
 - **fp8r**, प्रति row एक scale के साथ fp8 weights स्टोर करता है। [FP8 Storage](/configuration/optimization/fp8-storage/) के साथ, जिसे
   इसे इंस्टॉल करना चालू कर देता है, या `fp8_compute` के साथ, weights fp8 ही रहते हैं; वरना model लोड होते समय वे bf16 में
   फैला दिए जाते हैं।
@@ -151,8 +160,8 @@ Apple Silicon पर, जहाँ encoder के attention को ऐसी mem
 ## LoRAs
 
 FLUX.3 LoRAs किसी भी दूसरे LoRA की तरह इंस्टॉल होते हैं और Generate पैनल में **Concepts** के नीचे दिखते हैं। LoRA की
-`.safetensors` फ़ाइल इंस्टॉल करें, उदाहरण के लिए उसका डाउनलोड URL, Model Manager में पेस्ट करके, या एक Diffusers LoRA फ़ोल्डर
-(`pytorch_lora_weights.safetensors`)। कोई LoRA, transformer के layers को इन दो में से किसी भी तरीके से नाम दे सकता है:
+`.safetensors` फ़ाइल इंस्टॉल करें, उदाहरण के लिए उसका डाउनलोड URL, Model Manager में पेस्ट करके, या एक
+[Diffusers LoRA फ़ोल्डर](/users-guide/models/model-format-support/#loras-and-adapters)। कोई LoRA, transformer के layers को इन दो में से किसी भी तरीके से नाम दे सकता है:
 
 - diffusers के module नाम: `transformer.` के नीचे, जैसे diffusers और SimpleTuner के trainers किसी pipeline का LoRA सेव करते हैं;
   बिना prefix के, जैसे diffusers, transformer का अपना adapter सेव करता है (`save_lora_adapter`) और PEFT किसी model का state
