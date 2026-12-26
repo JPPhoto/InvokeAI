@@ -11,7 +11,7 @@ import torch
 from invokeai.backend.quantization import nvfp4_capability as caps
 from invokeai.backend.quantization import nvfp4_matmul as matmul
 from invokeai.backend.quantization.nvfp4 import dequantize_nvfp4_weight
-from invokeai.backend.quantization.torch_builds import is_windows_n1x_build
+from invokeai.backend.quantization.torch_builds import is_windows_n1x_build, is_windows_rtx5090_build
 from invokeai.backend.util import nvml
 
 _fast_dispatch_build_family_cache = caps._fast_dispatch_build_family
@@ -67,6 +67,13 @@ def hardware(monkeypatch):
     return machine
 
 
+@pytest.fixture(params=["AMD64", "x86_64"])
+def windows_rtx5090(hardware, request):
+    hardware.system, hardware.arch, hardware.driver = "Windows", request.param, "621.47"
+    hardware.properties = SimpleNamespace(name="NVIDIA GeForce RTX 5090", uuid="GPU-5090", major=12, minor=0)
+    return hardware
+
+
 def _key(device="cuda:0", dtype=torch.bfloat16):
     return caps._capability_key(SimpleNamespace(device=torch.device(device), dtype=dtype))
 
@@ -110,6 +117,53 @@ def test_only_measured_builds_probe_once_across_loads(monkeypatch, hardware, pro
     caps._device_identity.cache_clear()
     assert not caps._native_compute_available(_key())
     assert len(probes) == 2
+
+
+def test_windows_x64_rtx5090_exact_stack_probes_once(monkeypatch, windows_rtx5090, probes):
+    key = _key()
+    assert is_windows_rtx5090_build()
+    assert caps.safe_nvfp4_execution_context()
+    assert caps._fast_dispatch_build_family()
+    assert caps.check_launch(key)
+    assert caps._native_compute_available(key)
+    caps.begin_nvfp4_load()
+    assert caps._native_compute_available(_key())
+    assert probes == [key]
+
+
+@pytest.mark.parametrize(
+    "condition,build_supported",
+    [
+        ("torch-build", False),
+        ("cuda-runtime", False),
+        ("os", False),
+        ("platform-architecture", False),
+        ("gpu-name", True),
+        ("gpu-architecture", True),
+        ("driver", True),
+    ],
+)
+def test_windows_x64_rtx5090_near_misses_never_probe(monkeypatch, windows_rtx5090, probes, condition, build_supported):
+    match condition:
+        case "torch-build":
+            monkeypatch.setattr(torch, "__version__", "2.14.1+cu131")
+        case "cuda-runtime":
+            monkeypatch.setattr(torch.version, "cuda", "13.1")
+        case "os":
+            windows_rtx5090.system = "Linux"
+        case "platform-architecture":
+            windows_rtx5090.arch = "ARM64"
+        case "gpu-name":
+            windows_rtx5090.properties.name = "NVIDIA GeForce RTX 5080"
+        case "gpu-architecture":
+            windows_rtx5090.properties.minor = 1
+        case "driver":
+            windows_rtx5090.driver = "621.48"
+
+    assert is_windows_rtx5090_build() is build_supported
+    assert caps.safe_nvfp4_execution_context() is build_supported
+    assert not caps._native_compute_available(_key())
+    assert probes == []
 
 
 @pytest.mark.parametrize(

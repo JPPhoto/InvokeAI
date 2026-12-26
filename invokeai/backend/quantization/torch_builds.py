@@ -16,6 +16,16 @@ def is_windows_n1x_build() -> bool:
     )
 
 
+def is_windows_rtx5090_build() -> bool:
+    return (
+        str(torch.__version__) == "2.14.1+cu130"
+        and torch.version.cuda == "13.0"
+        and torch.version.hip is None
+        and platform.system() == "Windows"
+        and platform.machine() in {"AMD64", "x86_64"}
+    )
+
+
 def is_linux_gb10_build() -> bool:
     return (
         str(torch.__version__) == "2.14.1+cu130"

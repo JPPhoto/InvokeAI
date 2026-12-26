@@ -24,7 +24,6 @@ from invokeai.backend.quantization import nvfp4_validation as validation
 from invokeai.backend.quantization.block_scale_tiles import TILE_ROWS, block_scale_grid
 from invokeai.backend.quantization.nvfp4_capability import safe_nvfp4_execution_context as safe_nvfp4_execution_context
 from invokeai.backend.quantization.nvfp4_workspace import nvfp4_chunk_rows, nvfp4_fused_reference_rows
-from invokeai.backend.quantization.torch_builds import is_windows_n1x_build
 from invokeai.backend.util.cast_to_device import cast_to_device
 from invokeai.backend.util.logging import InvokeAILogger
 from invokeai.backend.util.oom import is_oom_error
@@ -248,14 +247,13 @@ def _fused_activation_supported(x: torch.Tensor) -> bool:
 
 @functools.cache
 def _fused_device_qualified(device_index: int) -> bool:
-    linux_gb10 = torch.__version__ == "2.14.1+cu130" and torch.version.cuda == "13.0"
-    windows_n1x = is_windows_n1x_build()
-    if not linux_gb10 and not windows_n1x:
+    profile = caps._build_device_profile()
+    if profile is None:
         return False
-    linux_gb10 = linux_gb10 and platform.system() == "Linux" and platform.machine() == "aarch64"
-    if not (linux_gb10 or windows_n1x) or torch.version.hip is not None:
-        return False
+    name, capability, _ = profile
     properties = torch.cuda.get_device_properties(device_index)
+    if properties.name != name or (properties.major, properties.minor) != capability:
+        return False
     try:
         triton = importlib.import_module("triton")
     except ModuleNotFoundError as exc:
@@ -263,7 +261,7 @@ def _fused_device_qualified(device_index: int) -> bool:
             return False
         raise
     triton_version = str(getattr(triton, "__version__", ""))
-    if windows_n1x:
+    if platform.system() == "Windows":
         try:
             triton_windows_version = metadata.version("triton-windows")
         except metadata.PackageNotFoundError:
@@ -272,9 +270,7 @@ def _fused_device_qualified(device_index: int) -> bool:
             return False
     elif triton_version != "3.8.0":
         return False
-    return properties.name == (
-        "NVIDIA GB10" if linux_gb10 else "NVIDIA RTX Spark N1X (6144-core Blackwell RTX GPU)"
-    ) and (properties.major, properties.minor) == (12, 1)
+    return True
 
 
 def _fused_activation_qualified(x: torch.Tensor) -> bool:

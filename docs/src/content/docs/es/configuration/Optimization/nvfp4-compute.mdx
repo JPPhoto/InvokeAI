@@ -43,10 +43,11 @@ visible y una de estas configuraciones exactas.
 | Sistema | GPU | PyTorch | CUDA | Controlador NVIDIA |
 | --- | --- | --- | --- | --- |
 | Linux aarch64 | NVIDIA GB10 | `2.14.1+cu130` | 13.0 | 580.178.04 |
+| Windows x64 | NVIDIA GeForce RTX 5090 (SM 12.0) | `2.14.1+cu130` | 13.0 | 621.47 |
 | Windows ARM64 | NVIDIA RTX Spark N1X | `2.14.0+cu134` | 13.4 | 621.47 |
 
 Si la configuración o la disposición no son compatibles o la validación supera el límite de memoria previsto,
-se decodifican los pesos. Las RTX de la serie 50 discretas, la RTX 4090 y los sistemas con varias GPU no están cualificados y usan pesos decodificados. La marca `full_precision_matrix_mult` del checkpoint siempre
+se decodifican los pesos. Las demás RTX discretas de la serie 50, la RTX 4090 y los sistemas con varias GPU no están cualificados y usan pesos decodificados. La marca `full_precision_matrix_mult` del checkpoint siempre
 hace que se decodifiquen los pesos de esa capa, incluso con `fp8_compute_full_precision_hints: false`.
 
 La carga parcial mantiene el mismo cálculo nativo. InvokeAI transfiere los pesos empaquetados y las escalas desde la
@@ -62,6 +63,8 @@ compilación opcional de Triton pueden demorar la primera generación con un tam
   dimensiones no son compatibles o el producto de las escalas es inseguro, decodifica los pesos solo para las entradas afectadas.
 - Si el empaquetador opcional de activaciones de Triton falla una comprobación, InvokeAI descarta el resultado
   parcial y repite toda la capa con el empaquetador estándar de PyTorch.
+- El empaquetador fusionado de activaciones en Windows x64 requiere Triton 3.8.0, proporcionado por
+  `triton-windows==3.8.0.post29`.
 - Si la multiplicación nativa falla la validación o se produce un fallo recuperable conocido del backend, InvokeAI
   avisa una vez (`Native NVFP4 scaled_mm disabled on <device> until restart.`), desactiva la multiplicación NVFP4 nativa en esa GPU hasta el reinicio y recalcula la capa con la
   entrada original y los pesos decodificados. Los demás formatos siguen disponibles.

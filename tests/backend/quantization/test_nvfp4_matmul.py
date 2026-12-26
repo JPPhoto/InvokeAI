@@ -5,6 +5,7 @@ fully qualified NVIDIA device and runs the real probe and BF16 launch with the s
 """
 
 import logging
+import platform
 import weakref
 from types import SimpleNamespace
 
@@ -35,7 +36,7 @@ from invokeai.backend.quantization.nvfp4 import (
     dequantize_nvfp4_weight,
     quantize_dense_to_nvfp4,
 )
-from invokeai.backend.quantization.torch_builds import is_windows_n1x_build
+from invokeai.backend.quantization.torch_builds import is_windows_n1x_build, is_windows_rtx5090_build
 from tests.fixtures.quantized_payloads import nvfp4_signed_tensors
 
 # Added to the faked native output: a result the dequantized fallback cannot produce, so a test can tell
@@ -327,7 +328,7 @@ class TestTheGates:
             nvfp4_matmul.set_nvfp4_compute_enabled(None)
 
     @pytest.mark.parametrize(
-        "system, machine, version, cuda, device_name, expected",
+        "system, machine, version, cuda, device_name, device_capability, expected",
         [
             (
                 "Windows",
@@ -335,6 +336,7 @@ class TestTheGates:
                 "2.14.0+cu134",
                 "13.0",
                 "NVIDIA RTX Spark N1X (6144-core Blackwell RTX GPU)",
+                (12, 1),
                 "needs a qualified NVFP4 build",
             ),
             (
@@ -343,6 +345,7 @@ class TestTheGates:
                 "2.14.0+cu134",
                 "13.4",
                 "NVIDIA RTX",
+                (12, 1),
                 "needs the exact NVIDIA RTX Spark N1X device",
             ),
             (
@@ -351,6 +354,7 @@ class TestTheGates:
                 "2.14.0+cu134",
                 "13.4",
                 "NVIDIA RTX Spark N1X (6144-core Blackwell RTX GPU)",
+                (12, 1),
                 None,
             ),
             (
@@ -359,20 +363,57 @@ class TestTheGates:
                 "2.14.0+cu134",
                 "13.4",
                 "NVIDIA RTX Spark N1X (6144-core Blackwell RTX GPU)",
+                (12, 1),
+                "needs a qualified NVFP4 build",
+            ),
+            (
+                "Windows",
+                "AMD64",
+                "2.14.1+cu130",
+                "13.0",
+                "NVIDIA GeForce RTX 5090",
+                (12, 0),
+                None,
+            ),
+            (
+                "Windows",
+                "AMD64",
+                "2.14.1+cu130",
+                "13.0",
+                "NVIDIA GeForce RTX 5080",
+                (12, 0),
+                "needs the exact NVIDIA GeForce RTX 5090 device",
+            ),
+            (
+                "Windows",
+                "AMD64",
+                "2.14.1+cu130",
+                "13.0",
+                "NVIDIA GeForce RTX 5090",
+                (12, 1),
+                "needs compute capability 12.0",
+            ),
+            (
+                "Windows",
+                "ARM64",
+                "2.14.1+cu130",
+                "13.0",
+                "NVIDIA GeForce RTX 5090",
+                (12, 0),
                 "needs a qualified NVFP4 build",
             ),
         ],
     )
-    def test_gpu_test_gate_admits_only_the_validated_build_or_exact_n1x(
-        self, monkeypatch, system, machine, version, cuda, device_name, expected
+    def test_gpu_test_gate_admits_only_the_validated_build_or_exact_device(
+        self, monkeypatch, system, machine, version, cuda, device_name, device_capability, expected
     ):
-        monkeypatch.setattr(nvfp4_matmul.platform, "system", lambda: system)
-        monkeypatch.setattr(nvfp4_matmul.platform, "machine", lambda: machine)
+        monkeypatch.setattr(platform, "system", lambda: system)
+        monkeypatch.setattr(platform, "machine", lambda: machine)
         monkeypatch.setattr(torch, "__version__", version)
         monkeypatch.setattr(torch.version, "cuda", cuda)
         monkeypatch.setattr(torch.version, "hip", None)
         monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (12, 1))
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: device_capability)
         monkeypatch.setattr(
             torch.cuda,
             "get_device_properties",
@@ -968,6 +1009,12 @@ def _nvidia_gpu_unavailable_reason() -> str | None:
         name = torch.cuda.get_device_properties(0).name
         if name != "NVIDIA RTX Spark N1X (6144-core Blackwell RTX GPU)":
             return "needs the exact NVIDIA RTX Spark N1X device"
+    if is_windows_rtx5090_build():
+        name = torch.cuda.get_device_properties(0).name
+        if name != "NVIDIA GeForce RTX 5090":
+            return "needs the exact NVIDIA GeForce RTX 5090 device"
+        if torch.cuda.get_device_capability(0) != (12, 0):
+            return "needs compute capability 12.0"
     return None
 
 

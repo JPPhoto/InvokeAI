@@ -43,10 +43,11 @@ GPU und einer der folgenden exakten Konfigurationen.
 | System | GPU | PyTorch | CUDA | NVIDIA-Treiber |
 | --- | --- | --- | --- | --- |
 | Linux aarch64 | NVIDIA GB10 | `2.14.1+cu130` | 13.0 | 580.178.04 |
+| Windows x64 | NVIDIA GeForce RTX 5090 (SM 12.0) | `2.14.1+cu130` | 13.0 | 621.47 |
 | Windows ARM64 | NVIDIA RTX Spark N1X | `2.14.0+cu134` | 13.4 | 621.47 |
 
 Bei anderen Konfigurationen, ungeeigneten Layouts oder zu hohem Speicherbedarf für die Prüfung dekodiert
-InvokeAI die Gewichte. Diskrete RTX-50-Karten, RTX 4090 und Mehr-GPU-Systeme sind nicht qualifiziert und verwenden dekodierte Gewichte. Die Markierung `full_precision_matrix_mult` im
+InvokeAI die Gewichte. Andere diskrete RTX-50-Karten, RTX 4090 und Mehr-GPU-Systeme sind nicht qualifiziert und verwenden dekodierte Gewichte. Die Markierung `full_precision_matrix_mult` im
 Checkpoint erzwingt für die jeweilige Schicht immer die Dekodierung, auch bei `fp8_compute_full_precision_hints: false`.
 
 Partielles Laden ändert die native Berechnung nicht. InvokeAI überträgt bei Bedarf gepackte Gewichte und Skalen
@@ -62,6 +63,8 @@ optionale Triton-Kompilierung können bei einer neuen Größe die erste Generier
   nicht unterstützten Formen und unsicheren Skalenprodukten dekodiert es die Gewichte nur für die betroffenen Eingaben.
 - Besteht der optionale Triton-Packer für Aktivierungen eine Prüfung nicht, verwirft InvokeAI das Teilergebnis und
   wiederholt die gesamte Schicht mit dem Standard-Packer von PyTorch.
+- Der fusionierte Aktivierungs-Packer unter Windows x64 benötigt Triton 3.8.0, bereitgestellt durch
+  `triton-windows==3.8.0.post29`.
 - Bei einem Prüffehler der nativen Multiplikation oder einem bekannten behebbaren Backend-Fehler warnt InvokeAI
   einmal (`Native NVFP4 scaled_mm disabled on <device> until restart.`), deaktiviert die native NVFP4-Multiplikation auf dieser GPU bis zum Neustart und berechnet die Schicht
   aus der ursprünglichen Eingabe mit dekodierten Gewichten neu. Andere Formate bleiben verfügbar.

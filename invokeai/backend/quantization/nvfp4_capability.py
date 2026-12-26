@@ -11,21 +11,36 @@ import torch
 from invokeai.backend.quantization import nvfp4_health
 from invokeai.backend.quantization.nvfp4_health import classify_scaled_mm_error
 from invokeai.backend.quantization.nvfp4_validation import NVFP4ValidationError, validate_nvfp4_output
-from invokeai.backend.quantization.torch_builds import is_linux_gb10_build, is_windows_n1x_build
+from invokeai.backend.quantization.torch_builds import (
+    is_linux_gb10_build,
+    is_windows_n1x_build,
+    is_windows_rtx5090_build,
+)
 from invokeai.backend.util import nvml
 from invokeai.backend.util.logging import InvokeAILogger
 from invokeai.backend.util.oom import is_oom_error
 
 logger = InvokeAILogger.get_logger(__name__)
 _SERIAL = "single-device default stream"
-_GB10 = ("NVIDIA GB10", "580.178.04")
-_N1X = ("NVIDIA RTX Spark N1X (6144-core Blackwell RTX GPU)", "621.47")
+_GB10 = ("NVIDIA GB10", (12, 1), "580.178.04")
+_N1X = ("NVIDIA RTX Spark N1X (6144-core Blackwell RTX GPU)", (12, 1), "621.47")
+_RTX5090 = ("NVIDIA GeForce RTX 5090", (12, 0), "621.47")
+
+
+def _build_device_profile() -> tuple[str, tuple[int, int], str] | None:
+    if is_windows_n1x_build():
+        return _N1X
+    if is_linux_gb10_build():
+        return _GB10
+    if is_windows_rtx5090_build():
+        return _RTX5090
+    return None
 
 
 @functools.cache
 def _fast_dispatch_build_family() -> bool:
     """Cache the process-static build gate used only to select the lower-overhead stream check."""
-    return is_windows_n1x_build() or is_linux_gb10_build()
+    return safe_nvfp4_execution_context()
 
 
 def _stock_stream_helper(function: object, expected_name: str, c_api_name: str) -> object | None:
@@ -115,7 +130,7 @@ def _scaled_mm_v2_recipe() -> tuple[list[int], list[int]] | None:
 
 def safe_nvfp4_execution_context() -> bool:
     """The build gate alone. Each launch must also check the device, dtype and current stream."""
-    return is_windows_n1x_build() or is_linux_gb10_build()
+    return _build_device_profile() is not None
 
 
 def _build_gate_reason() -> str | None:
@@ -193,8 +208,7 @@ def _unavailable_reason(key: _CapabilityKey) -> tuple[str, int] | None:
     if key.capability < (10, 0):
         major, minor = key.capability
         return f"it needs compute capability 10.0 or newer, this GPU has {major}.{minor}", logging.INFO
-    profile = _N1X if is_windows_n1x_build() else _GB10
-    if key.capability != (12, 1) or (key.identity[0], key.driver) != profile:
+    if (key.identity[0], key.capability, key.driver) != _build_device_profile():
         return (
             f"{key.identity[0]} with capability {key.capability} and driver {key.driver} is not qualified",
             logging.INFO,

@@ -5,6 +5,7 @@ health retirement, and fallback ownership with a fake kernel backed by the eager
 """
 
 import errno
+import platform
 import threading
 import weakref
 from concurrent.futures import ThreadPoolExecutor
@@ -492,6 +493,42 @@ def test_a_subnormal_scale_product_retries_the_same_layer_on_its_next_input(fuse
         ),
         (
             "Windows",
+            "2.14.1+cu130",
+            "3.8.0",
+            "3.8.0.post29",
+            "NVIDIA GeForce RTX 5090",
+            (12, 0),
+            True,
+        ),
+        (
+            "Windows",
+            "2.14.1+cu130",
+            "3.8.1",
+            "3.8.0.post29",
+            "NVIDIA GeForce RTX 5090",
+            (12, 0),
+            False,
+        ),
+        (
+            "Windows",
+            "2.14.1+cu130",
+            "3.8.0",
+            "3.8.0",
+            "NVIDIA GeForce RTX 5090",
+            (12, 0),
+            False,
+        ),
+        (
+            "Windows",
+            "2.14.1+cu130",
+            "3.8.0",
+            "3.8.0.post29",
+            "NVIDIA GeForce RTX 5080",
+            (12, 0),
+            False,
+        ),
+        (
+            "Windows",
             "2.14.0+cu134",
             "3.8.0",
             "3.8.0",
@@ -526,8 +563,9 @@ def test_a_subnormal_scale_product_retries_the_same_layer_on_its_next_input(fuse
 def test_the_cached_profile_gate_admits_only_the_measured_combination(
     monkeypatch, system, torch_build, triton_version, triton_windows_version, device_name, capability, expected
 ):
-    monkeypatch.setattr(nvfp4_matmul.platform, "system", lambda: system)
-    monkeypatch.setattr(nvfp4_matmul.platform, "machine", lambda: "ARM64" if system == "Windows" else "aarch64")
+    monkeypatch.setattr(platform, "system", lambda: system)
+    machine = "aarch64" if system == "Linux" else "AMD64" if torch_build == "2.14.1+cu130" else "ARM64"
+    monkeypatch.setattr(platform, "machine", lambda: machine)
     monkeypatch.setattr(torch, "__version__", torch_build)
     monkeypatch.setattr(torch.version, "cuda", "13.4" if "cu134" in torch_build else "13.0")
     monkeypatch.setattr(torch.version, "hip", None)
