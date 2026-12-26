@@ -101,12 +101,14 @@ sie nicht ausgefüllt sind. Ein Diffusers-Modell verwendet seine enthaltenen Kom
 
 Die int8- und nvfp4-Builds beider Checkpoints von Comfy-Org sind Starter-Modelle. Black Forest Labs veröffentlicht außerdem von jedem einen fp8-Build
 (`fp8r`) und einen nvfp4-Build im Ordner `variants/` seiner Repositorys. Diese sind keine Starter-Modelle,
-weil die Dateien von Klein und Klein Base beide `model.safetensors` heißen. Installieren Sie einen über die URL im Model Manager
-und benennen Sie ihn dann um, damit sich die Modelle unterscheiden lassen. Die URLs sind auf die Revisionen festgelegt, gegen die InvokeAI geprüft wurde:
+weil die Dateien von Klein und Klein Base beide `model.safetensors` heißen. Benennen Sie das installierte Modell um, damit sich die beiden unterscheiden lassen.
+Die URLs sind auf die Revisionen festgelegt, gegen die InvokeAI geprüft wurde:
 Die Klein-Datei wurde vollständig geladen, die Klein-Base-Datei anhand ihres Headers mit ihr verglichen.
 
 - Klein: `https://huggingface.co/black-forest-labs/flux-3-image-klein/resolve/337337621b8526e120f2275d250242f4a6bedd75/variants/fp8r/model.safetensors`
 - Klein Base: `https://huggingface.co/black-forest-labs/flux-3-image-klein-base/resolve/3f7fa5ee22ca1d5a5cc095ac7cc96e6a173b4c86/variants/fp8r/model.safetensors`
+
+Beide Dateien sind zugangsbeschränkt. Melden Sie sich bei Hugging Face an, laden Sie die gewünschte Datei herunter und installieren Sie sie anschließend im Model Manager von der Festplatte.
 
 Die Comfy-Org-NVFP4-Startermodelle verwenden eine zugangsbeschränkte Datei-URL. Fügen Sie eine passende `remote_api_tokens`-Regel in `invokeai.yaml` ein
 und starten Sie InvokeAI anschließend neu. Das Token unter **API Keys** wird für Repository-Installationen verwendet. Diese Regel beschränkt den Zugriff auf

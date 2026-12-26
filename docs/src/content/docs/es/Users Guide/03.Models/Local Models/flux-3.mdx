@@ -101,12 +101,14 @@ no están rellenados. Un modelo Diffusers usa sus componentes incluidos, salvo q
 
 Las versiones int8 y nvfp4 de Comfy-Org de ambos checkpoints son modelos iniciales. Black Forest Labs también publica una versión fp8
 (`fp8r`) y una nvfp4 de cada uno, en la carpeta `variants/` de sus repositorios. No son modelos iniciales,
-porque los archivos de Klein y de Klein Base se llaman ambos `model.safetensors`. Instala uno por URL en el Model Manager
-y después cámbiale el nombre para poder distinguir los modelos. Las URL están fijadas a las revisiones con las que se comprobó InvokeAI:
+porque los archivos de Klein y de Klein Base se llaman ambos `model.safetensors`. Cambia el nombre del modelo instalado para distinguirlos.
+Las URL están fijadas a las revisiones con las que se comprobó InvokeAI:
 el archivo de Klein se cargó completo, y el de Klein Base se comparó con él por su cabecera.
 
 - Klein: `https://huggingface.co/black-forest-labs/flux-3-image-klein/resolve/337337621b8526e120f2275d250242f4a6bedd75/variants/fp8r/model.safetensors`
 - Klein Base: `https://huggingface.co/black-forest-labs/flux-3-image-klein-base/resolve/3f7fa5ee22ca1d5a5cc095ac7cc96e6a173b4c86/variants/fp8r/model.safetensors`
+
+Ambos archivos están restringidos. Inicia sesión en Hugging Face, descarga el archivo que quieras y luego instálalo desde el disco en el Model Manager.
 
 Los modelos iniciales NVFP4 de Comfy-Org usan una URL de archivo con acceso restringido. Añade una regla coincidente de `remote_api_tokens` en
 `invokeai.yaml` y reinicia InvokeAI. El token de **API Keys** se usa para instalaciones por repositorio. Esta regla limita el acceso a las URL HTTPS del

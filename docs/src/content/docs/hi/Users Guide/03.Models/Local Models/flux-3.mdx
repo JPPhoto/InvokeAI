@@ -100,12 +100,14 @@ FLUX.3 को तीन components चाहिए:
 
 दोनों checkpoints के Comfy-Org के int8 और nvfp4 builds, starter models हैं। Black Forest Labs भी हर एक का एक fp8 build
 (`fp8r`) और एक nvfp4 build प्रकाशित करता है, अपनी repositories के `variants/` फ़ोल्डर में। ये starter models नहीं हैं,
-क्योंकि Klein और Klein Base दोनों की फ़ाइलों का नाम `model.safetensors` है। Model Manager में URL से एक इंस्टॉल करें,
-फिर उसका नाम बदलें ताकि models को अलग-अलग पहचाना जा सके। URLs उन revisions पर pin किए गए हैं जिनके साथ InvokeAI की जाँच की गई थी:
+क्योंकि Klein और Klein Base दोनों की फ़ाइलों का नाम `model.safetensors` है। दोनों में फ़र्क करने के लिए इंस्टॉल किए गए model का नाम बदलें।
+URLs उन revisions पर pin किए गए हैं जिनके साथ InvokeAI की जाँच की गई थी:
 Klein फ़ाइल पूरी लोड की गई थी, और Klein Base फ़ाइल की तुलना उसके header से की गई थी।
 
 - Klein: `https://huggingface.co/black-forest-labs/flux-3-image-klein/resolve/337337621b8526e120f2275d250242f4a6bedd75/variants/fp8r/model.safetensors`
 - Klein Base: `https://huggingface.co/black-forest-labs/flux-3-image-klein-base/resolve/3f7fa5ee22ca1d5a5cc095ac7cc96e6a173b4c86/variants/fp8r/model.safetensors`
+
+दोनों फ़ाइलें gated हैं। Hugging Face में sign in करें, पसंद की फ़ाइल डाउनलोड करें और फिर उसे Model Manager में disk से install करें।
 
 Comfy-Org के NVFP4 starter models, gated file URL इस्तेमाल करते हैं। `invokeai.yaml` में मेल खाती `remote_api_tokens` rule जोड़ें और फिर InvokeAI restart करें।
 **API Keys** के नीचे दिया token repository installs के लिए है। यह rule access को Comfy-Org के FLUX.3 repository के HTTPS URLs तक सीमित रखता है।
