@@ -1,7 +1,7 @@
 ---
 title: NVFP4 गणना
 description: योग्य हार्डवेयर पर समर्थित NVFP4 layers को native FP4 matrix multiplication से चलाएँ।
-lastUpdated: 2026-12-23
+lastUpdated: 2026-12-26
 sidebar:
   order: 8
 ---
@@ -54,14 +54,16 @@ InvokeAI पहले GPU पर एक छोटा multiplication आज़म
 
 ## मापे गए परिणाम
 
-ये बताए गए hardware पर अलग-अलग runs हैं, अन्य systems, models या settings के लिए गारंटी नहीं। LTX-2.5 Dev, 512x320, नौ frames, 30 steps, केवल denoising:
+LTX-2.5 Dev के ये denoising समय fixed seed और 30 steps पर हैं। BF16 मान उसी device के पुराने controls हैं। Convert किए NVFP4 native मान दो warm runs का औसत हैं। 9-frame clip 512x320 और 33-frame clip 768x512 है। Loading, conversion, encoding और decoding शामिल नहीं हैं।
 
-| System | BF16 | Native NVFP4 |
-| --- | --- | --- |
-| Linux aarch64, NVIDIA GB10 | 49.43 s | 56.92 s |
-| Windows ARM64, NVIDIA RTX Spark N1X | 54.51 s | 210.09 s |
+| System | Frames | पुराना BF16 control | load पर BF16 से convert, native NVFP4 औसत | NVFP4 peak allocated memory |
+| --- | ---: | ---: | ---: | ---: |
+| Linux aarch64, NVIDIA GB10 | 9 | 46.53 s | 37.43 s | 10.68 GiB |
+| Linux aarch64, NVIDIA GB10 | 33 | 167.00 s | 125.08 s | 10.91 GiB |
+| Windows ARM64, NVIDIA RTX Spark N1X | 9 | 54.86 s | 61.27 s | 10.68 GiB |
+| Windows ARM64, NVIDIA RTX Spark N1X | 33 | 187.04 s | 143.62 s | 10.91 GiB |
 
-Packed weights दोनों systems पर transformer का storage 35.37 GiB से घटाकर 10.57 GiB कर देते हैं। इस model के लिए native NVFP4 दोनों पर BF16 से धीमा था। Windows Spark पर यह फ़िलहाल काफ़ी धीमा है; कारण अज्ञात है और जाँच जारी है। जब तक यह हल नहीं होता, वहाँ `nvfp4_compute` बंद रखें: packed weights फिर भी memory बचाते हैं और InvokeAI उन्हें हर forward पर decode करता है। GB10 पर सेव की गई NVFP4 copy वाला Krea-2 Turbo [Weight Storage के मापों](/configuration/optimization/fp8-storage/#measured-configurations) में BF16 से तेज़ था। Z-Image की पूरी तुलनाएँ बाकी हैं।
+Windows का छोटा clip BF16 से धीमा है। बड़ा clip दोनों systems पर तेज़ है। ये दो workloads सामान्य speedup या crossover point साबित नहीं करते। Native NVFP4 समान seed पर image details बदल सकता है। Z-Image और Krea-2 के माप [Weight Storage](/configuration/optimization/fp8-storage/#measured-configurations) में देखें।
 
 ## Scales, adapters और batches
 

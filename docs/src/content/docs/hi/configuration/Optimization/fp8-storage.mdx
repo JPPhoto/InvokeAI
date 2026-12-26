@@ -1,7 +1,7 @@
 ---
 title: Weight Storage
 description: लोड करते समय समर्थित model weights को रखने या convert करने का तरीका चुनें।
-lastUpdated: 2026-12-23
+lastUpdated: 2026-12-26
 sidebar:
   order: 3
 ---
@@ -60,20 +60,29 @@ Partial loading में FP8 का गणना-पथ इस पर निर
 
 ## मापी गई configurations
 
-नीचे दिए आँकड़े बताए गए hardware पर अलग-अलग runs के हैं। ये अन्य GPUs, drivers, PyTorch builds, models या batch sizes के लिए गारंटी नहीं हैं। Native NVFP4 केवल [Native eligibility](/configuration/optimization/nvfp4-compute/#native-eligibility) में दी गई दो सटीक configurations तक सीमित है। Discrete RTX 50-series cards, RTX 4090 और multi-GPU systems इसके लिए qualified नहीं हैं और decoded weights इस्तेमाल करते हैं। Z-Image की पूरी तुलनाएँ बाकी हैं।
+ये दिए गए hardware पर माप हैं, अन्य systems, models या settings की गारंटी नहीं। Native NVFP4 केवल [Native eligibility](/configuration/optimization/nvfp4-compute/#native-eligibility) की दो सटीक configurations तक सीमित है। Discrete RTX 50-series cards, RTX 4090 और multi-GPU systems native NVFP4 के लिए qualified नहीं हैं।
 
-Linux aarch64 पर NVIDIA GB10 के साथ Krea-2 Turbo, 1024x1024, 8 steps, batch size 1, पाँच warm images का median, इसलिए समय में वह loading शामिल नहीं है जो पहली image में होती है। Peak memory नमूने से मापी गई GPU process memory है। हर सेव की गई copy अपने compute switch चालू करके चली।
+Z-Image Turbo, 1024x1024, 9 Euler steps, seed 42 और एक fixed prompt। समय एक GPU पर पाँच warm denoises का median है। Text encoding, model loading और VAE समय शामिल नहीं हैं। Peak allocated memory resident denoising के दौरान PyTorch allocation है।
+
+| Variant | Linux GB10 | Windows N1X | Peak allocated GiB |
+| --- | ---: | ---: | ---: |
+| BF16 | 11.57 s | 12.06 s | 12.07 |
+| Published NVFP4, decoded | 14.93 s | 20.17 s | 4.72 |
+| Published NVFP4, native compute | 10.61 s | 10.34 s | 4.72 |
+| load पर BF16 से convert, native compute | 10.46 s | 10.10 s | 3.94 |
+
+दोनों native NVFP4 variants ने माँगे गए objects बनाए रखे, लेकिन उनका shape और background बदल गया। दोनों systems पर दोनों variants, BF16 के विरुद्ध 20 dB image-similarity target (PSNR) से नीचे रहे। एक prompt से दूसरी images की quality का अनुमान नहीं लगाया जा सकता। Conversion केवल eligible layers पर लागू होता है। Baseline के लिए original BF16 model इस्तेमाल करें। बार-बार उपयोग के लिए converted copy save करें ताकि हर load पर conversion न करना पड़े।
+
+Linux aarch64 पर NVIDIA GB10 के साथ Krea-2 Turbo, 1024x1024, 8 steps, batch size 1, पाँच warm images का median। समय में वह loading शामिल नहीं है जो पहली image में होती है। Peak memory नमूने से मापी गई GPU process memory है। हर saved copy अपने compute switch के साथ चली।
 
 | Checkpoint | Compute switch | समय | Peak GPU process memory |
-| --- | --- | --- | --- |
+| --- | --- | ---: | ---: |
 | BF16 मूल | कोई नहीं | 16.86 s | 37.25 GiB |
-| सेव किया गया scaled FP8 | `fp8_compute` | 20.66 s | 25.68 GiB |
-| सेव किया गया INT8 | `int8_compute` | 13.59 s | 25.68 GiB |
-| सेव किया गया NVFP4 | `nvfp4_compute` | 12.12 s | 20.50 GiB |
+| Saved scaled FP8 | `fp8_compute` | 20.66 s | 25.68 GiB |
+| Saved INT8 | `int8_compute` | 13.59 s | 25.68 GiB |
+| Saved NVFP4 | `nvfp4_compute` | 12.12 s | 20.50 GiB |
 
-इस hardware पर scaled FP8 copy BF16 से धीमी थी, जबकि INT8 और NVFP4 copies तेज़ थीं। तीनों copies ने BF16 से कम memory इस्तेमाल की। LTX-2.5 के परिणाम [NVFP4 Compute](/configuration/optimization/nvfp4-compute/#measured-results) में हैं। RTX 4090 पर INT8 timings [INT8 Compute](/configuration/optimization/int8-compute/) में हैं।
-
-
+इस hardware पर scaled FP8 copy BF16 से धीमी थी, जबकि INT8 और NVFP4 copies तेज़ थीं। तीनों copies ने BF16 से कम sampled GPU process memory इस्तेमाल की। LTX-2.5 के परिणाम [NVFP4 Compute](/configuration/optimization/nvfp4-compute/#measured-results) में हैं। RTX 4090 पर INT8 timings [INT8 Compute](/configuration/optimization/int8-compute/) में हैं।
 ## Load log पढ़ना
 
 एक load दो तरह की पंक्तियाँ लिखता है। Storage पंक्ति बताती है कि Invoke ने क्या install किया: क्या रखा, convert या decode किया, और क्यों। उदाहरण के लिए `Krea-2: kept 380 of 400 marked int8/int4 layer(s) packed (int8_tensorwise checkpoint; 0 int4, 380 int8); decoded 20 to bfloat16 (protected module paths).` Packed NVFP4 और INT8 layers के लिए storage पंक्ति compute के बारे में कोई दावा नहीं करती।

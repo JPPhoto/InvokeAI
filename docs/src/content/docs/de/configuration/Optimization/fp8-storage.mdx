@@ -1,7 +1,7 @@
 ---
 title: Gewichtsspeicherung
 description: Legen Sie fest, wie unterstützte Modellgewichte beim Laden gespeichert oder konvertiert werden.
-lastUpdated: 2026-12-23
+lastUpdated: 2026-12-26
 sidebar:
   order: 3
 ---
@@ -60,20 +60,29 @@ Beim partiellen Laden hängt der FP8-Rechenpfad davon ab, welche Gewichte auf di
 
 ## Gemessene Konfigurationen
 
-Die folgenden Werte stammen aus einzelnen Läufen auf der genannten Hardware und sind keine Zusagen für andere GPUs, Treiber, PyTorch-Builds, Modelle oder Batch-Größen. Natives NVFP4 ist auf die beiden genauen Konfigurationen unter [Native Eignung](/configuration/optimization/nvfp4-compute/#native-eligibility) beschränkt. Diskrete RTX-50-Karten, RTX 4090 und Mehr-GPU-Systeme sind dafür nicht qualifiziert und verwenden dekodierte Gewichte. Vollständige Z-Image-Vergleiche stehen noch aus.
+Dies sind Messungen auf der genannten Hardware und keine Zusagen für andere Systeme, Modelle oder Einstellungen. Natives NVFP4 ist auf die zwei exakten Konfigurationen unter [Voraussetzungen für native Ausführung](/configuration/optimization/nvfp4-compute/#native-eligibility) beschränkt. Diskrete RTX-50-Karten, RTX 4090 und Mehr-GPU-Systeme sind für natives NVFP4 nicht qualifiziert.
 
-Krea-2 Turbo auf Linux aarch64 mit einer NVIDIA GB10, 1024x1024, 8 Schritte, Batch-Größe 1, Median aus fünf warmen Bildern, die Zeiten enthalten also nicht das Laden, das beim ersten Bild mitläuft. Der Spitzenspeicher ist der gemessene GPU-Prozessspeicher. Jede gespeicherte Kopie lief mit eingeschaltetem eigenem Compute-Schalter.
+Z-Image Turbo mit 1024x1024, 9 Euler-Schritten, Seed 42 und einem festen Prompt. Die Zeiten sind der Median aus fünf warmen Denoising-Läufen auf einer GPU. Textkodierung, Modellladen und VAE-Arbeit sind nicht enthalten. Der zugewiesene Spitzenspeicher ist die PyTorch-Zuweisung während des Denoisings mit residentem Modell.
+
+| Variante | Linux GB10 | Windows N1X | Zugewiesener Spitzenspeicher in GiB |
+| --- | ---: | ---: | ---: |
+| BF16 | 11,57 s | 12,06 s | 12,07 |
+| Veröffentlichtes NVFP4, dekodiert | 14,93 s | 20,17 s | 4,72 |
+| Veröffentlichtes NVFP4, native Berechnung | 10,61 s | 10,34 s | 4,72 |
+| Beim Laden aus BF16 konvertiert, native Berechnung | 10,46 s | 10,10 s | 3,94 |
+
+Beide nativen NVFP4-Varianten erhielten die angefragten Objekte, veränderten aber deren Form und den Hintergrund. Beide blieben auf beiden Systemen unter dem BF16-Bildähnlichkeitsziel von 20 dB (PSNR). Ein Prompt sagt die Qualität anderer Bilder nicht voraus. Die Konvertierung betrifft nur geeignete Schichten. Verwende das originale BF16-Modell als Referenz. Für wiederholte Nutzung speichere eine konvertierte Kopie, damit nicht bei jedem Laden erneut konvertiert wird.
+
+Krea-2 Turbo unter Linux aarch64 mit einer NVIDIA GB10, 1024x1024, 8 Schritte, Batch-Größe 1, Median aus fünf warmen Bildern. Die Zeiten enthalten nicht das Laden, das beim ersten Bild mitläuft. Der Spitzenspeicher ist der gemessene GPU-Prozessspeicher. Jede gespeicherte Kopie lief mit ihrem eigenen Compute-Schalter.
 
 | Checkpoint | Compute-Schalter | Zeit | Spitzen-GPU-Prozessspeicher |
-| --- | --- | --- | --- |
+| --- | --- | ---: | ---: |
 | BF16-Original | keiner | 16,86 s | 37,25 GiB |
 | Gespeichertes skaliertes FP8 | `fp8_compute` | 20,66 s | 25,68 GiB |
 | Gespeichertes INT8 | `int8_compute` | 13,59 s | 25,68 GiB |
 | Gespeichertes NVFP4 | `nvfp4_compute` | 12,12 s | 20,50 GiB |
 
-Auf dieser Hardware war die skalierte FP8-Kopie langsamer als BF16, die INT8- und NVFP4-Kopien waren schneller. Alle drei Kopien brauchten weniger Speicher als BF16. Ergebnisse für LTX-2.5 stehen unter [NVFP4 Compute](/configuration/optimization/nvfp4-compute/#measured-results). INT8-Zeiten auf einer RTX 4090 stehen unter [INT8 Compute](/configuration/optimization/int8-compute/).
-
-
+Auf dieser Hardware war die skalierte FP8-Kopie langsamer als BF16, während die INT8- und NVFP4-Kopien schneller waren. Alle drei Kopien benötigten weniger gemessenen GPU-Prozessspeicher als BF16. Ergebnisse für LTX-2.5 stehen unter [NVFP4 Compute](/configuration/optimization/nvfp4-compute/#measured-results). INT8-Zeiten auf einer RTX 4090 stehen unter [INT8 Compute](/configuration/optimization/int8-compute/).
 ## Das Lade-Log lesen
 
 Ein Ladevorgang protokolliert zwei Arten von Zeilen. Die Speicherzeile sagt, was Invoke installiert hat: was beibehalten, konvertiert oder dekodiert wurde und warum. Zum Beispiel `Krea-2: kept 380 of 400 marked int8/int4 layer(s) packed (int8_tensorwise checkpoint; 0 int4, 380 int8); decoded 20 to bfloat16 (protected module paths).` Bei gepackten NVFP4- und INT8-Schichten enthält die Speicherzeile keine Aussage zur Berechnung.

@@ -1,7 +1,7 @@
 ---
 title: Cómputo NVFP4
 description: Ejecuta capas NVFP4 compatibles con multiplicación matricial FP4 nativa cuando haya hardware cualificado.
-lastUpdated: 2026-12-23
+lastUpdated: 2026-12-26
 sidebar:
   order: 8
 ---
@@ -54,14 +54,16 @@ compilación opcional de Triton pueden demorar la primera generación con un tam
 
 ## Resultados medidos
 
-Son ejecuciones individuales en el hardware indicado, no garantías para otros sistemas, modelos o ajustes. LTX-2.5 Dev, 512x320, nueve fotogramas, 30 pasos, solo eliminación de ruido:
+Estos son tiempos de denoising de LTX-2.5 Dev con semilla fija y 30 pasos. Los valores BF16 son controles anteriores en el mismo dispositivo. Los valores de NVFP4 nativo convertido son medias de dos ejecuciones en caliente. El clip de 9 fotogramas es 512x320 y el de 33 es 768x512. Se excluyen la carga, la conversión, la codificación y la decodificación.
 
-| Sistema | BF16 | NVFP4 nativo |
-| --- | --- | --- |
-| Linux aarch64, NVIDIA GB10 | 49,43 s | 56,92 s |
-| Windows ARM64, NVIDIA RTX Spark N1X | 54,51 s | 210,09 s |
+| Sistema | Fotogramas | Control BF16 anterior | Convertido desde BF16 al cargar, media de NVFP4 nativo | Memoria máxima asignada de NVFP4 |
+| --- | ---: | ---: | ---: | ---: |
+| Linux aarch64, NVIDIA GB10 | 9 | 46,53 s | 37,43 s | 10,68 GiB |
+| Linux aarch64, NVIDIA GB10 | 33 | 167,00 s | 125,08 s | 10,91 GiB |
+| Windows ARM64, NVIDIA RTX Spark N1X | 9 | 54,86 s | 61,27 s | 10,68 GiB |
+| Windows ARM64, NVIDIA RTX Spark N1X | 33 | 187,04 s | 143,62 s | 10,91 GiB |
 
-Los pesos empaquetados reducen el almacenamiento del transformer de 35,37 GiB a 10,57 GiB en ambos sistemas. Para este modelo, NVFP4 nativo fue más lento que BF16 en ambos. En Windows Spark es actualmente mucho más lento; la causa no está explicada y se está investigando. Mientras no se resuelva, deja `nvfp4_compute` desactivado allí: los pesos empaquetados siguen ahorrando memoria e InvokeAI los decodifica en cada pasada. Krea-2 Turbo con una copia NVFP4 guardada fue más rápido que BF16 en la GB10 en las [mediciones de Weight Storage](/configuration/optimization/fp8-storage/#measured-configurations). Faltan las comparaciones completas de Z-Image.
+El clip corto de Windows sigue siendo más lento que BF16. El clip más largo es más rápido en ambos sistemas. Estos dos casos no demuestran una mejora general ni un punto de cruce. NVFP4 nativo puede cambiar detalles de la imagen con la misma semilla. Consulta las mediciones de Z-Image y Krea-2 en [Weight Storage](/configuration/optimization/fp8-storage/#measured-configurations).
 
 ## Escalas, adaptadores y lotes
 

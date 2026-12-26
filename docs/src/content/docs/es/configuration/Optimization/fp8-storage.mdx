@@ -1,7 +1,7 @@
 ---
 title: Almacenamiento de pesos
 description: Elige cómo se conservan o convierten los pesos compatibles al cargar un modelo.
-lastUpdated: 2026-12-23
+lastUpdated: 2026-12-26
 sidebar:
   order: 3
 ---
@@ -60,20 +60,29 @@ Con carga parcial, la ruta de cálculo FP8 depende de qué pesos caben en la GPU
 
 ## Configuraciones medidas
 
-Las cifras siguientes son ejecuciones individuales en el hardware indicado, no garantías para otras GPU, controladores, compilaciones de PyTorch, modelos o tamaños de lote. NVFP4 nativo se limita a las dos configuraciones exactas de [Elegibilidad nativa](/configuration/optimization/nvfp4-compute/#native-eligibility). Las RTX de la serie 50 discretas, la RTX 4090 y los sistemas con varias GPU no están cualificados para NVFP4 nativo y usan pesos decodificados. Faltan las comparaciones completas de Z-Image.
+Son mediciones en el hardware indicado, no garantías para otros sistemas, modelos o ajustes. NVFP4 nativo se limita a las dos configuraciones exactas de [Elegibilidad nativa](/configuration/optimization/nvfp4-compute/#native-eligibility). Las RTX discretas de la serie 50, la RTX 4090 y los sistemas con varias GPU no están cualificados para NVFP4 nativo.
 
-Krea-2 Turbo en Linux aarch64 con una NVIDIA GB10, 1024x1024, 8 pasos, tamaño de lote 1, mediana de cinco imágenes en caliente, así que los tiempos no incluyen la carga que sí incluye la primera imagen. La memoria máxima es la memoria muestreada del proceso en GPU. Cada copia guardada se ejecutó con su propio interruptor de cómputo activado.
+Z-Image Turbo a 1024x1024, 9 pasos Euler, semilla 42 y un único prompt fijo. Los tiempos son la mediana de cinco ejecuciones de denoising en caliente con una GPU. Se excluyen la codificación de texto, la carga del modelo y el trabajo del VAE. La memoria máxima asignada es la asignación de PyTorch durante el denoising con el modelo residente.
+
+| Variante | Linux GB10 | Windows N1X | Memoria máxima asignada en GiB |
+| --- | ---: | ---: | ---: |
+| BF16 | 11,57 s | 12,06 s | 12,07 |
+| NVFP4 publicado, decodificado | 14,93 s | 20,17 s | 4,72 |
+| NVFP4 publicado, cálculo nativo | 10,61 s | 10,34 s | 4,72 |
+| Convertido desde BF16 al cargar, cálculo nativo | 10,46 s | 10,10 s | 3,94 |
+
+Las dos variantes NVFP4 nativas conservaron los objetos solicitados, pero cambiaron su forma y el fondo. Ambas quedaron por debajo del objetivo de similitud de imagen de 20 dB (PSNR) frente a BF16 en los dos sistemas. Un solo prompt no permite predecir la calidad de otras imágenes. La conversión solo afecta a las capas aptas. Usa el modelo BF16 original como referencia. Para usos repetidos, guarda una copia convertida y evita convertirla en cada carga.
+
+Krea-2 Turbo en Linux aarch64 con una NVIDIA GB10, 1024x1024, 8 pasos y tamaño de lote 1, mediana de cinco imágenes en caliente. Los tiempos excluyen la carga que sí incluye la primera imagen. La memoria máxima es la memoria muestreada del proceso en GPU. Cada copia guardada se ejecutó con su propio interruptor de cómputo activado.
 
 | Checkpoint | Interruptor de cómputo | Tiempo | Memoria máxima del proceso en GPU |
-| --- | --- | --- | --- |
+| --- | --- | ---: | ---: |
 | Original BF16 | ninguno | 16,86 s | 37,25 GiB |
 | FP8 escalado guardado | `fp8_compute` | 20,66 s | 25,68 GiB |
 | INT8 guardado | `int8_compute` | 13,59 s | 25,68 GiB |
 | NVFP4 guardado | `nvfp4_compute` | 12,12 s | 20,50 GiB |
 
-En este hardware la copia FP8 escalada fue más lenta que BF16, y las copias INT8 y NVFP4 fueron más rápidas. Las tres copias usaron menos memoria que BF16. Los resultados de LTX-2.5 están en [NVFP4 Compute](/configuration/optimization/nvfp4-compute/#measured-results). Los tiempos de INT8 en una RTX 4090 están en [INT8 Compute](/configuration/optimization/int8-compute/).
-
-
+En este hardware la copia FP8 escalada fue más lenta que BF16, mientras que las copias INT8 y NVFP4 fueron más rápidas. Las tres copias usaron menos memoria muestreada del proceso en GPU que BF16. Los resultados de LTX-2.5 están en [NVFP4 Compute](/configuration/optimization/nvfp4-compute/#measured-results). Los tiempos de INT8 en una RTX 4090 están en [INT8 Compute](/configuration/optimization/int8-compute/).
 ## Leer el registro de carga
 
 Una carga registra dos tipos de línea. La línea de almacenamiento indica qué instaló Invoke: qué conservó, convirtió o decodificó, y por qué. Por ejemplo, `Krea-2: kept 380 of 400 marked int8/int4 layer(s) packed (int8_tensorwise checkpoint; 0 int4, 380 int8); decoded 20 to bfloat16 (protected module paths).` En las capas NVFP4 e INT8 empaquetadas, la línea de almacenamiento no afirma nada sobre el cómputo.

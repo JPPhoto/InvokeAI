@@ -1,7 +1,7 @@
 ---
 title: NVFP4 Compute
 description: Run supported NVFP4 transformer layers with native FP4 matrix multiplication when qualified hardware is available.
-lastUpdated: 2026-12-23
+lastUpdated: 2026-12-26
 sidebar:
   order: 8
 ---
@@ -60,20 +60,16 @@ successful GPU test alone confirms native execution or a speedup. See
 
 ## Measured results
 
-These are single runs on the stated hardware, not guarantees for other systems, models or settings. LTX-2.5 Dev,
-512x320, nine frames, 30 steps, denoising only:
+These are LTX-2.5 Dev denoising times at a fixed seed and 30 steps. The BF16 values are earlier same-device controls. The converted NVFP4 native values are means of two warm runs. The 9-frame clip is 512x320 and the 33-frame clip is 768x512. Loading, conversion, encoding and decoding are excluded.
 
-| System | BF16 | Native NVFP4 |
-| --- | --- | --- |
-| Linux aarch64, NVIDIA GB10 | 49.43 s | 56.92 s |
-| Windows ARM64, NVIDIA RTX Spark N1X | 54.51 s | 210.09 s |
+| System | Frames | Earlier BF16 control | Converted from BF16 at load, native NVFP4 mean | NVFP4 peak allocated memory |
+| --- | ---: | ---: | ---: | ---: |
+| Linux aarch64, NVIDIA GB10 | 9 | 46.53 s | 37.43 s | 10.68 GiB |
+| Linux aarch64, NVIDIA GB10 | 33 | 167.00 s | 125.08 s | 10.91 GiB |
+| Windows ARM64, NVIDIA RTX Spark N1X | 9 | 54.86 s | 61.27 s | 10.68 GiB |
+| Windows ARM64, NVIDIA RTX Spark N1X | 33 | 187.04 s | 143.62 s | 10.91 GiB |
 
-Packed weights cut the transformer's storage from 35.37 GiB to 10.57 GiB on both systems. For this model, native
-NVFP4 was slower than BF16 on both. On Windows Spark it is currently much slower, and the cause is unexplained and under
-investigation. Until that is resolved, leave `nvfp4_compute` off there: the packed weights still save memory, and
-InvokeAI decodes them per forward. Krea-2 Turbo with a saved NVFP4 copy on the GB10 ran faster than BF16 in the
-[measurements under Weight Storage](/configuration/optimization/fp8-storage/#measured-configurations). Full Z-Image
-comparisons are outstanding.
+The small Windows clip remains slower than BF16. The larger clip is faster on both systems. These two workloads do not establish a general speedup or a crossover point. Native NVFP4 can change image details at the same seed. For Z-Image and Krea-2 measurements, see [Weight Storage](/configuration/optimization/fp8-storage/#measured-configurations).
 
 ## Scales, adapters, and batches
 

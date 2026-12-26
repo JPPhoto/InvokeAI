@@ -1,7 +1,7 @@
 ---
 title: Weight Storage
 description: Choose how supported model weights are retained or converted when loaded.
-lastUpdated: 2026-12-23
+lastUpdated: 2026-12-26
 sidebar:
   order: 3
 ---
@@ -89,27 +89,29 @@ when the model is fully resident. Native NVFP4 and INT8 compute use the same mat
 
 ## Measured configurations
 
-The figures below are individual runs on the stated hardware, not guarantees for other GPUs, drivers, PyTorch builds,
-models or batch sizes. Native NVFP4 is limited to the two exact configurations listed under
-[Native eligibility](/configuration/optimization/nvfp4-compute/#native-eligibility). Discrete RTX 50-series cards,
-RTX 4090 and multi-GPU systems are not qualified for native NVFP4 and use decoded weights. Full Z-Image comparisons are
-outstanding.
+These are measurements on the stated hardware, not guarantees for other systems, models or settings. Native NVFP4 is limited to the two exact configurations listed under [Native eligibility](/configuration/optimization/nvfp4-compute/#native-eligibility). Discrete RTX 50-series cards, RTX 4090 and multi-GPU systems are not qualified for native NVFP4.
 
-Krea-2 Turbo on Linux aarch64 with an NVIDIA GB10, 1024x1024, 8 steps, batch size 1, median of five warm images, so the times exclude the loading that the first image includes. Peak memory is sampled GPU process memory. Each
-saved copy ran with its own compute switch on.
+Z-Image Turbo, 1024x1024, 9 Euler steps, seed 42 and one fixed prompt. Times are the median of five warm denoises on one GPU. Text encoding, model loading and VAE work are excluded. Peak allocated memory is the PyTorch allocation during resident denoising.
+
+| Variant | Linux GB10 | Windows N1X | Peak allocated GiB |
+| --- | ---: | ---: | ---: |
+| BF16 | 11.57 s | 12.06 s | 12.07 |
+| Published NVFP4, decoded | 14.93 s | 20.17 s | 4.72 |
+| Published NVFP4, native compute | 10.61 s | 10.34 s | 4.72 |
+| Converted from BF16 at load, native compute | 10.46 s | 10.10 s | 3.94 |
+
+Both native NVFP4 variants preserved the requested objects but changed their shape and the background. Both fell short of the 20 dB image-similarity target (PSNR) against BF16 on both systems. One prompt cannot predict quality for other images. Conversion applies only to eligible layers. Use the original BF16 model for a baseline. For repeated use, save a converted copy to avoid converting at each load.
+
+Krea-2 Turbo on Linux aarch64 with an NVIDIA GB10, 1024x1024, 8 steps, batch size 1, median of five warm images. Times exclude loading that the first image includes. Peak memory is sampled GPU process memory. Each saved copy ran with its own compute switch on.
 
 | Checkpoint | Compute switch | Time | Peak GPU process memory |
-| --- | --- | --- | --- |
+| --- | --- | ---: | ---: |
 | BF16 original | none | 16.86 s | 37.25 GiB |
 | Saved scaled FP8 | `fp8_compute` | 20.66 s | 25.68 GiB |
 | Saved INT8 | `int8_compute` | 13.59 s | 25.68 GiB |
 | Saved NVFP4 | `nvfp4_compute` | 12.12 s | 20.50 GiB |
 
-On this hardware the scaled FP8 copy was slower than BF16 and the INT8 and NVFP4 copies were faster. All three copies
-used less memory than BF16. For LTX-2.5 results, see
-[NVFP4 Compute](/configuration/optimization/nvfp4-compute/#measured-results). INT8 timings on an RTX 4090 are under
-[INT8 Compute](/configuration/optimization/int8-compute/).
-
+On this hardware the scaled FP8 copy was slower than BF16, while the INT8 and NVFP4 copies were faster. All three copies used less sampled GPU process memory than BF16. For LTX-2.5 results, see [NVFP4 Compute](/configuration/optimization/nvfp4-compute/#measured-results). INT8 timings on an RTX 4090 are under [INT8 Compute](/configuration/optimization/int8-compute/).
 ## Reading the load log
 
 A load logs two kinds of line. The storage line says what Invoke installed: what it kept, converted or decoded, and
