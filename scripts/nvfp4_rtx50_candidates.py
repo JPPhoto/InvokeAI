@@ -78,16 +78,11 @@ def validate_dispatch(report: dict, arm: str, expected: dict[str, int]) -> tuple
     routes = []
     for row in report["stages"]:
         stage, resident, route, calls, counts = (row[key] for key in ("stage", "resident", "route", "calls", "counts"))
-        # Unmatched shape lookups are normal for nontarget layers. Dispatch misses are not.
         if (
             calls <= 0
             or len(resident) != len(stage[1])
             or not all(resident)
             or route not in {"reference_eager", "reference_fused", "triton"}
-            or any(
-                counts.get(key) for key in ("triton_misses", "triton_retries", "reference_misses", "reference_retries")
-            )
-            or any(key.startswith("fallback:") for key in counts)
         ):
             raise RuntimeError(f"{arm} recorded an incomplete or nonresident NVFP4 dispatch: {row}")
         chunks = [ceil(shape.rows / shape.chunk_rows) for shape in stage[1]]
@@ -95,25 +90,28 @@ def validate_dispatch(report: dict, arm: str, expected: dict[str, int]) -> tuple
         inputs = 2 if stage[0] == "cross" else 1
         packs = calls * sum(chunks[:inputs])
         multiplies = calls * sum(chunks)
-        if counts.get("scale_checks") != calls * inputs or counts.get("status_reads") != calls:
-            raise RuntimeError(f"{arm} traced incomplete scale checks or status reads: {row}")
+        warm = {"scale_checks": calls * inputs, "status_reads": calls, "host_reads": calls}
         if route == "triton":
             if stage not in wanted:
                 raise RuntimeError(f"{arm} published an unexpected Triton stage: {stage}")
-            if (
-                counts.get("triton_hits") != calls
-                or counts.get("triton_shape_hits") != calls
-                or counts.get("guarded_pack_launches") != packs
-                or counts.get("triton_matmul_launches") != multiplies
-            ):
-                raise RuntimeError(f"{arm} traced incomplete guarded Triton work: {row}")
+            warm.update(
+                triton_hits=calls,
+                triton_shape_hits=calls,
+                guarded_pack_launches=packs,
+                triton_matmul_launches=multiplies,
+            )
             published[stage] += calls
-        elif (
-            counts.get("reference_hits") != calls
-            or counts.get("fused_pack_calls" if route == "reference_fused" else "eager_pack_calls") != packs
-            or counts.get("reference_matmul_launches") != multiplies
-        ):
-            raise RuntimeError(f"{arm} traced incomplete protected PyTorch work: {row}")
+        else:
+            warm.update(reference_hits=calls, reference_matmul_launches=multiplies)
+            warm["fused_pack_calls" if route == "reference_fused" else "eager_pack_calls"] = packs
+            if route == "reference_eager" and stage[1][0].calibrated:
+                # Static eager packing checks finite input extrema separately from the scale status.
+                warm["host_reads"] += calls
+            # Nontarget layers can miss a shape lookup before taking the reference route.
+            if "triton_shape_misses" in counts:
+                warm["triton_shape_misses"] = counts["triton_shape_misses"]
+        if counts != warm:
+            raise RuntimeError(f"{arm} expected warmed {route} counts {warm}, observed {row}")
         for shape in stage[1]:
             logical[shape._replace(chunk_rows=0)] += calls
         routes.append({key: row[key] for key in ("stage", "resident", "route", "calls", "counts")})

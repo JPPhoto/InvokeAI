@@ -39,6 +39,7 @@ def _row(stage, route, calls):
             "guarded_pack_launches": calls * chunks[0],
             "triton_matmul_launches": calls * sum(chunks),
         }
+    counts["host_reads"] = calls
     return {"stage": stage, "resident": (True,) * len(stage[1]), "route": route, "calls": calls, "counts": counts}
 
 
@@ -108,7 +109,7 @@ def test_context_candidate_preserves_joint_hits_and_matches_ungrouped_reference(
     _, baseline = benchmark.validate_dispatch(_report([joint, ungrouped]), "baseline", {_GROUP: 8})
     assert logical == baseline
     ungrouped["counts"]["reference_matmul_launches"] -= 1
-    with pytest.raises(RuntimeError, match="incomplete protected PyTorch"):
+    with pytest.raises(RuntimeError, match="expected warmed reference_fused"):
         benchmark.validate_dispatch(_report([joint, ungrouped]), "baseline", {_GROUP: 8})
 
 

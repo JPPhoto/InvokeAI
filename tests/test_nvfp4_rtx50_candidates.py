@@ -133,6 +133,7 @@ def _cross_report():
             "triton_hits": 2,
             "scale_checks": 4,
             "status_reads": 2,
+            "host_reads": 2,
             "guarded_pack_launches": 6,
             "triton_matmul_launches": 10,
         },
@@ -167,3 +168,73 @@ def test_cross_trace_rejects_wrong_order_and_incomplete_work(fault):
         row["counts"][fault] -= 1
     with pytest.raises(RuntimeError, match="candidate"):
         validate_dispatch(report, "candidate", {_CROSS: 2})
+
+
+@pytest.mark.parametrize("extra", ["fused_pack_calls", "eager_pack_calls", "reference_matmul_launches", "host_reads"])
+def test_warm_triton_rejects_extra_work(extra):
+    report = _cross_report()
+    counts = report["stages"][0]["counts"]
+    counts[extra] = counts.get(extra, 0) + 1
+    with pytest.raises(RuntimeError, match="candidate"):
+        validate_dispatch(report, "candidate", {_CROSS: 2})
+
+
+@pytest.mark.parametrize(
+    ("route", "calibrated", "pack", "reads"),
+    [
+        ("reference_fused", False, "fused_pack_calls", 1),
+        ("reference_eager", False, "eager_pack_calls", 1),
+        ("reference_eager", True, "eager_pack_calls", 2),
+    ],
+    ids=["fused", "eager", "eager-calibrated"],
+)
+def test_warm_reference_requires_exact_host_reads_and_no_other_launches(route, calibrated, pack, reads):
+    shape = ProjectionShape(19, 128, 64, 19, False, calibrated)
+    counts = {
+        "triton_shape_misses": 1,
+        "reference_hits": 1,
+        "scale_checks": 1,
+        "status_reads": 1,
+        "host_reads": reads,
+        pack: 1,
+        "reference_matmul_launches": 1,
+    }
+    row = {"stage": ("single", (shape,), ()), "resident": (True,), "route": route, "calls": 1, "counts": counts}
+    report = {"stages": [row], "native_projections": 1, "decoded_projections": 0, "health_fallback_counts": {}}
+    _, logical = validate_dispatch(report, "baseline", {})
+    assert logical == {shape._replace(chunk_rows=0): 1}
+    for extra in (
+        "eager_pack_calls",
+        "fused_pack_calls",
+        "guarded_pack_launches",
+        "triton_matmul_launches",
+        "host_reads",
+    ):
+        row["counts"] = counts | {extra: counts.get(extra, 0) + 1}
+        with pytest.raises(RuntimeError, match="baseline"):
+            validate_dispatch(report, "baseline", {})
+    row["counts"] = counts | {"host_reads": reads - 1}
+    with pytest.raises(RuntimeError, match="baseline"):
+        validate_dispatch(report, "baseline", {})
+
+
+def test_cold_reference_validation_cannot_pass_as_a_warmed_trace():
+    # First-use validation compares the fused pack with an eager pack and reads back results.
+    row = {
+        "stage": ("single", (ProjectionShape(19, 128, 64, 19, False, False),), ()),
+        "resident": (True,),
+        "route": "reference_fused",
+        "calls": 1,
+        "counts": {
+            "reference_hits": 1,
+            "scale_checks": 1,
+            "status_reads": 1,
+            "host_reads": 5,
+            "fused_pack_calls": 1,
+            "eager_pack_calls": 1,
+            "reference_matmul_launches": 1,
+        },
+    }
+    report = {"stages": [row], "native_projections": 1, "decoded_projections": 0, "health_fallback_counts": {}}
+    with pytest.raises(RuntimeError, match="baseline"):
+        validate_dispatch(report, "baseline", {})
