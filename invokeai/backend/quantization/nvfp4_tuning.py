@@ -2,8 +2,10 @@
 
 import functools
 import platform
+from collections.abc import Callable, Mapping
 from importlib.metadata import PackageNotFoundError, version
 from threading import Lock
+from types import MappingProxyType
 from typing import Literal, NamedTuple
 
 import torch
@@ -13,6 +15,7 @@ from invokeai.backend.quantization.nvfp4_capability import (
     _device_identity,
     safe_nvfp4_execution_context,
 )
+from invokeai.backend.quantization.nvfp4_workspace import nvfp4_chunk_rows
 from invokeai.backend.quantization.torch_builds import is_linux_gb10_build, is_windows_n1x_build
 from invokeai.backend.util.logging import InvokeAILogger
 
@@ -46,6 +49,38 @@ class StackFingerprint(NamedTuple):
     triton_distribution: str
     triton_build: str
     layout_revision: int
+
+
+_ProfileTable = dict[StageKind, dict[StackFingerprint, dict[Stage, tuple[Tile, ...]]]]
+_ProjectionGeometry = tuple[int, int, tuple[bool, ...], bool]  # rows, k, ordered biases, calibrated
+
+
+class _ProfileIndex(NamedTuple):
+    source: _ProfileTable
+    chunk_rows: Callable[..., int]
+    shapes: Mapping[tuple[int, int], Mapping[_ProjectionGeometry, tuple[ProjectionShape, ...]]]
+
+
+def _build_profile_index(profiles: _ProfileTable) -> _ProfileIndex:
+    """Snapshot canonical shapes for single-activation stages under the fixed fused partition."""
+    indexed: dict[tuple[int, int], dict[_ProjectionGeometry, tuple[ProjectionShape, ...]]] = {}
+    stages: tuple[StageKind, ...] = ("single", "group")
+    for stage in stages:
+        for kind, shapes, order in {key for profile in profiles.get(stage, {}).values() for key in profile}:
+            if kind != stage or order or not shapes or (kind == "single") != (len(shapes) == 1):
+                continue
+            first = shapes[0]
+            if (
+                not first.chunk_rows
+                or first.chunk_rows != min(first.rows, nvfp4_chunk_rows(first.n, first.k, fused=True))
+                or any(shape._replace(bias=first.bias) != first for shape in shapes[1:])
+            ):
+                continue
+            geometry = first.rows, first.k, tuple(shape.bias for shape in shapes), first.calibrated
+            indexed.setdefault((len(shapes), first.n), {})[geometry] = shapes
+    return _ProfileIndex(
+        profiles, nvfp4_chunk_rows, MappingProxyType({key: MappingProxyType(bucket) for key, bucket in indexed.items()})
+    )
 
 
 # Bump when the kernels, strategy, partition, or canonical BF16/32x4x4 layout contract changes.
@@ -372,6 +407,7 @@ def _release_profiles() -> dict[StageKind, dict[StackFingerprint, dict[Stage, tu
 
 _RELEASE_PROFILES = _release_profiles()
 _PROFILES = _RELEASE_PROFILES
+_PROFILE_INDEX = _build_profile_index(_PROFILES)
 _logged_unmatched_release_stacks: set[StackFingerprint] = set()
 _unmatched_release_stacks_lock = Lock()
 

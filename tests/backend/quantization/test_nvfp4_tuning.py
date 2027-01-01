@@ -9,6 +9,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from invokeai.backend.quantization import nvfp4_capability as caps
 from invokeai.backend.quantization import nvfp4_matmul as matmul
 from invokeai.backend.quantization import nvfp4_tuning as tuning
+from invokeai.backend.quantization import nvfp4_workspace as workspace
 from invokeai.backend.quantization.nvfp4_capability import _CapabilityKey
 from scripts import benchmark_nvfp4 as bench
 
@@ -151,6 +152,114 @@ def test_only_exact_installed_stack_reuses_profile(monkeypatch, profiled_stack):
     monkeypatch.setattr(tuning, "version", lambda name: "3.8.0.post1")
     tuning.stack_fingerprint.cache_clear()
     assert tuning.select_triton_tiles(context, "single", projections) is None
+
+
+@pytest.mark.parametrize("kind", ["single", "group"])
+def test_indexed_selection_reuses_exact_shapes_and_skips_miss_work(monkeypatch, profiled_stack, caplog, kind):
+    context, fingerprint = profiled_stack
+    shape = tuning.ProjectionShape(4608, 10240, 3840, 4128, False, True)
+    shapes = (shape,) if kind == "single" else (shape, shape._replace(bias=True))
+    tiles = (_SQUARE_TILE,) * len(shapes)
+    different_rows = tuple(item._replace(rows=4609) for item in shapes)
+    invalid_partition = tuple(item._replace(rows=4610, chunk_rows=4112) for item in shapes)
+    other_driver = "580.178.05"
+    profiles = {
+        kind: {
+            fingerprint: {(kind, shapes, ()): tiles, (kind, invalid_partition, ()): tiles},
+            fingerprint._replace(driver=other_driver): {(kind, different_rows, ()): tiles},
+        }
+    }
+    monkeypatch.setattr(tuning, "_RELEASE_PROFILES", profiles)
+    monkeypatch.setattr(tuning, "_PROFILES", profiles)
+    monkeypatch.setattr(tuning, "_PROFILE_INDEX", tuning._build_profile_index(profiles))
+    caplog.set_level("INFO", logger=tuning.__name__)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("indexed selection rebuilt detailed shape or recalculated its chunk partition")
+
+    monkeypatch.setattr(matmul, "_triton_projection_shapes", unexpected)
+    monkeypatch.setattr(workspace, "nvfp4_bf16_reserve", unexpected)
+    select_tiles = tuning.select_triton_tiles
+    looked_up = []
+
+    def count_tile_lookup(stack, stage, candidate):
+        looked_up.append(candidate)
+        return select_tiles(stack, stage, candidate)
+
+    monkeypatch.setattr(tuning, "select_triton_tiles", count_tile_lookup)
+    x = torch.empty((shape.rows, shape.k), device="meta", dtype=torch.bfloat16)
+    weight = torch.empty((shape.n, shape.k // 2), device="meta", dtype=torch.uint8)
+    grid = torch.empty((shape.n, shape.k // 16), device="meta", dtype=torch.uint8)
+    scale = torch.empty((), device="meta")
+    bias = torch.empty((shape.n,), device="meta", dtype=torch.bfloat16)
+    operands = tuple((weight, grid, scale, bias if item.bias else None) for item in shapes)
+    projection = matmul._Projection(x, operands, context, scale)
+
+    selected = matmul._select_triton_stage(projection)
+    assert selected == (kind, shapes, tiles)
+    assert selected.shapes is shapes
+    assert looked_up == [shapes]
+    other = projection._replace(x=x.new_empty((4609, shape.k)))
+    assert matmul._select_triton_stage(other) is None
+    assert matmul._select_triton_stage(other._replace(context=replace(context, driver=other_driver))) == (
+        kind,
+        different_rows,
+        tiles,
+    )
+    assert looked_up == [shapes, different_rows, different_rows]
+    looked_up.clear()
+
+    misses = [
+        projection._replace(x=x[:-1]),
+        projection._replace(x=x[:, :-64]),
+        projection._replace(x=x.new_empty((4610, shape.k))),
+        projection._replace(operands=((weight[:-128], grid[:-128], scale, None),) + operands[1:]),
+        projection._replace(operands=((weight, grid, scale, bias),) + operands[1:]),
+        projection._replace(input_scale=None),
+    ]
+    if kind == "group":
+        misses.extend(
+            (projection._replace(operands=operands[::-1]), projection._replace(operands=(*operands, operands[0])))
+        )
+    for missed in misses:
+        assert matmul._select_triton_stage(missed) is None
+    assert not looked_up
+    assert not caplog.records
+
+    unmatched = projection._replace(context=replace(context, driver="580.178.09"))
+    for _ in range(2):
+        assert matmul._select_triton_stage(unmatched) is None
+    assert not looked_up
+    assert len(caplog.records) == 1
+    assert "protected PyTorch" in caplog.records[0].message
+
+
+def test_unindexed_override_uses_current_table_and_restores_release_dispatch(monkeypatch, profiled_stack):
+    context, fingerprint = profiled_stack
+    x = torch.empty((3, 64), dtype=torch.bfloat16)
+    weight = torch.empty((128, 32), dtype=torch.uint8)
+    operands = ((weight, torch.empty((128, 4), dtype=torch.uint8), torch.empty(()), None),)
+    projection = matmul._Projection(x, operands, context)
+    shape = tuning.ProjectionShape(3, 128, 64, 3, False, False)
+    release_tiles = (_SQUARE_TILE,)
+    profiles = {"single": {fingerprint: {("single", (shape,), ()): release_tiles}}}
+    monkeypatch.setattr(tuning, "_PROFILES", profiles)
+    monkeypatch.setattr(tuning, "_PROFILE_INDEX", tuning._build_profile_index(profiles))
+    assert matmul._select_triton_stage(projection) == ("single", (shape,), release_tiles)
+
+    other_shape = shape._replace(rows=2, chunk_rows=2)
+    other_projection = projection._replace(x=x[:-1])
+    other_tiles = ((16, 64, 64, 4, 2),)
+    other_stage = ("single", (other_shape,), ())
+    other_profile = {other_stage: other_tiles}
+    with monkeypatch.context() as override:
+        override.setattr(tuning, "_PROFILES", {"single": {fingerprint: other_profile}})
+        assert matmul._select_triton_stage(projection) is None
+        assert matmul._select_triton_stage(other_projection) == ("single", (other_shape,), other_tiles)
+        other_profile[other_stage] = release_tiles
+        assert matmul._select_triton_stage(other_projection) == ("single", (other_shape,), release_tiles)
+    assert matmul._select_triton_stage(other_projection) is None
+    assert matmul._select_triton_stage(projection) == ("single", (shape,), release_tiles)
 
 
 @pytest.fixture

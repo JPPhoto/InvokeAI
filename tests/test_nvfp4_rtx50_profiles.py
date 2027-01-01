@@ -11,6 +11,8 @@ from invokeai.backend.quantization import nvfp4_capability as caps
 from invokeai.backend.quantization import nvfp4_health as health
 from invokeai.backend.quantization import nvfp4_matmul as matmul
 from invokeai.backend.quantization import nvfp4_tuning as tuning
+from invokeai.backend.quantization.nvfp4 import NVFP4Linear
+from invokeai.backend.util.triton_kernels import TritonKernelHealth
 from scripts import nvfp4_rtx50_profiles
 
 _DESKTOP_MODELS = ("5050", "5060", "5060 Ti", "5070", "5070 Ti", "5080", "5090", "5090 D", "5090 D v2")
@@ -107,6 +109,7 @@ def _install_release_profiles(monkeypatch):
     profiles = tuning._release_profiles()
     monkeypatch.setattr(tuning, "_RELEASE_PROFILES", profiles)
     monkeypatch.setattr(tuning, "_PROFILES", profiles)
+    monkeypatch.setattr(tuning, "_PROFILE_INDEX", tuning._build_profile_index(profiles))
     return profiles
 
 
@@ -355,6 +358,69 @@ def test_image_group_preflight_requires_exact_shape_and_stack(hardware, monkeypa
         tuning._device_fingerprint.cache_clear()
         assert matmul.has_nvfp4_image_group_profile(x, 10240, 2)
     assert stack.probes == []
+
+
+def test_indexed_group_dispatch_requires_exact_geometry_and_rechecks_live_stream(hardware, monkeypatch):
+    device, gpu, stack = hardware
+    gpu.name = "NVIDIA GeForce RTX 5060 Ti"
+    _install_release_profiles(monkeypatch)
+    x = torch.empty((4608, 3840), dtype=torch.bfloat16, device=device)
+    out = tuple(torch.empty((4608, 10240), dtype=torch.bfloat16, device=device) for _ in range(2))
+    modules = tuple(
+        NVFP4Linear(
+            torch.empty((10240, 1920), dtype=torch.uint8, device="meta"),
+            torch.empty((10240, 240), dtype=torch.float8_e4m3fn, device="meta"),
+            torch.empty((), dtype=torch.float32, device="meta"),
+        )
+        for _ in range(2)
+    )
+    for module in modules:
+        for name, value in module.named_buffers(recurse=False):
+            setattr(module, name, value.as_subclass(_CUDAProjectionTensor))
+
+    calls = []
+
+    def launch(projections, shapes, tiles, *_args, **kwargs):
+        assert projections[0].x is x
+        assert shapes == (tuning.ProjectionShape(4608, 10240, 3840, 4128, False, False),) * 2
+        assert tiles == ((128, 128, 128, 4, 3),) * 2
+        assert not kwargs["native_conversion"]
+        calls.append("triton")
+        return out
+
+    def reference(projection):
+        calls.append("protected_pytorch")
+        if not caps.check_launch(projection.context):
+            return None
+        return tuple(item[: projection.x.shape[0]] for item in out)
+
+    strategy = matmul._TritonStrategy()
+    monkeypatch.setattr(strategy, "_launch", launch)
+    monkeypatch.setattr(matmul, "_triton_strategy", strategy)
+    monkeypatch.setattr(matmul, "_fused_pack_health", TritonKernelHealth())
+    monkeypatch.setattr(matmul, "_select_fused_kernels", lambda *_: object())
+    monkeypatch.setattr(matmul, "_load_triton_matmul", object)
+    monkeypatch.setattr(matmul, "_launch_reference_group", reference)
+
+    assert matmul.try_nvfp4_projections(x, modules) is out
+    miss = matmul.try_nvfp4_projections(x[:-1], modules)
+    assert isinstance(miss, tuple)
+    assert all(item.shape == (4607, 10240) for item in miss)
+
+    select_tiles = tuning.select_triton_tiles
+
+    def change_stream(*args, **kwargs):
+        tiles = select_tiles(*args, **kwargs)
+        assert tiles
+        stack.stream = 1
+        return tiles
+
+    with monkeypatch.context() as changed_stream:
+        changed_stream.setattr(tuning, "select_triton_tiles", change_stream)
+        assert matmul.try_nvfp4_projections(x, modules) is None
+    stack.stream = 0
+    assert matmul.try_nvfp4_projections(x, modules) is out
+    assert calls == ["triton", "protected_pytorch", "protected_pytorch", "triton"]
 
 
 @pytest.mark.parametrize("system", ["Linux", "Windows"])

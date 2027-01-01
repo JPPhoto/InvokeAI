@@ -1242,6 +1242,37 @@ class _TritonSelection(NamedTuple):
 
 
 def _select_triton_stage(*projections: _Projection, order: tuple[int, ...] = ()) -> _TritonSelection | None:
+    index = tuning._PROFILE_INDEX
+    if (
+        len(projections) != 1
+        or order
+        or index.source is not tuning._PROFILES
+        or index.chunk_rows is not nvfp4_chunk_rows
+    ):
+        return _select_triton_stage_unindexed(*projections, order=order)
+
+    projection = projections[0]
+    stage: tuning.StageKind = "group" if len(projection.operands) > 1 else "single"
+    context = projection.context
+    if not tuning.has_triton_profiles(stage, context=context):
+        return None
+    if (shapes := _indexed_triton_shapes(projection)) is None:
+        return None
+    tiles = tuning.select_triton_tiles(context, stage, shapes)
+    return _TritonSelection(stage, shapes, tiles) if tiles is not None else None
+
+
+def _indexed_triton_shapes(projection: _Projection) -> tuple[tuning.ProjectionShape, ...] | None:
+    x, operands, _, input_scale = projection
+    bucket = tuning._PROFILE_INDEX.shapes.get((len(operands), operands[0][0].size(0)))
+    if bucket is None or x.ndim == 0 or not (k := x.size(-1)):
+        return None
+    return bucket.get(
+        (x.numel() // k, k, tuple(operand[3] is not None for operand in operands), input_scale is not None)
+    )
+
+
+def _select_triton_stage_unindexed(*projections: _Projection, order: tuple[int, ...] = ()) -> _TritonSelection | None:
     _, operands, context, _ = projections[0]
     stage: tuning.StageKind = "cross" if len(projections) == 2 else "group" if len(operands) > 1 else "single"
     if not tuning.has_triton_profiles(stage, context=context):
