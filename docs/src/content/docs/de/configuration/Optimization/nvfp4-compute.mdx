@@ -156,14 +156,24 @@ optionale Triton-Kompilierung können bei einer neuen Größe die erste Generier
 
 **Z-Image Turbo unter Windows 11 x64 mit der RTX 5090.** Der [Vergleich mit BF16, skaliertem FP8 und INT8](/configuration/optimization/fp8-storage/#measured-configurations) zeigt Laufzeiten, Bildähnlichkeit und Checkpoint-Größen für natives NVFP4.
 
-**Z-Image Turbo unter Linux x86_64 mit der RTX 5080.** Mit echten Checkpoint-Gewichten und synthetischer
-Konditionierung lieferten die sechs Profile dieselben Ausgaben und denselben GPU-Spitzenspeicher nach dem
-Aufwärmen wie der abgesicherte PyTorch-Pfad. Es trat kein Rückfall auf den Ersatzpfad auf. Der Median der
-paarweise verglichenen Denoising-Zeiten sank um 6,98 % für kalibriertes NVFP4 bei 1024×1024, um 3,06 % nach
-Konvertierung von BF16 zu NVFP4 bei 1024×1024 und um 1,87 % für die konvertierten Gruppen bei 2048×2048.
-Die Unterstützung weiterer Kombinationen aus Desktop-GPU und Software stützt sich auf SM 12.0 und
-synthetische Projektionstests mit zwei Seeds auf der RTX 5080 unter Linux und der RTX 5090 unter Linux
-und Windows. Die Checkpoint-Zeiten gelten für die geprüften Workloads mit der RTX 5080 unter Linux.
+**Z-Image Turbo unter Linux x86_64 mit der RTX 5080 und 5090.** Mit echten Checkpoint-Gewichten und
+synthetischer Konditionierung lieferten alle sechs Profile bitgenau dieselben Ergebnisse wie der
+abgesicherte PyTorch-Pfad. Der Ersatzpfad kam nie zum Einsatz. Der maximale GPU-Speicherbedarf nach dem
+Aufwärmen blieb gleich. Die Tabelle zeigt die Verkürzung der Denoising-Zeit nach dem Aufwärmen für je
+drei Messpaare mit wechselnder Reihenfolge.
+
+| Z-Image Turbo | RTX 5080 | RTX 5090 |
+| --- | ---: | ---: |
+| Kalibriertes NVFP4, 1024×1024 | 6,98 % | 10,86 % |
+| Von BF16 in NVFP4 konvertiert, 1024×1024 | 3,06 % | 4,48 % |
+
+Bei 2048×2048 verkürzten die gruppierten Projektionen die Denoising-Zeit auf der 5080 um 1,87 %.
+Auf der 5090 schwankten die Ergebnisse. Der Median der Zeitverhältnisse der ersten drei Messpaare
+ergab eine Verlangsamung um 0,59 %. Bei der Wiederholung mit acht Paaren war Triton um 3,14 % schneller
+und gewann sechs Vergleiche. Der Benchmark verwendete auf beiden GPUs vor Einführung der automatischen
+Auswahl dieselben Profile. Die Checkpoint-Zeiten gelten nur für diese beiden Linux-Systeme. Die Unterstützung
+weiterer Desktop-Konfigurationen stützt sich auf SM 12.0 und synthetische Tests mit beiden Linux-Karten
+und einer RTX 5090 unter Windows.
 [Benchmark-Ergebnisse der Desktop-RTX-50-Serie](/development/guides/qualify-nvfp4-triton/#rtx-50-series-z-image-checkpoint-benchmark)
 
 **LTX-2.5 Dev auf ARM64-Spark-Systemen.** Die Tabelle zeigt die Denoising-Zeiten mit festem Seed und 30 Schritten. Die BF16-Werte sind frühere Kontrollen auf demselben Gerät. Die nativen NVFP4-Werte nach Konvertierung sind Mittelwerte aus zwei warmen Läufen. Der Clip mit 9 Frames hat 512x320, der mit 33 Frames 768x512. Laden, Konvertierung, Kodierung und Dekodierung sind nicht enthalten.

@@ -228,6 +228,24 @@ they complete timing, even if the case has no `selected` plan. After an interrup
 `--rtx50-targets` with a fresh `--output` basename. Ordinary `--recheck` can skip plans. Generation uses
 the published release profile table.
 
+The [Linux RTX 5080 full sweep](https://github.com/invoke-ai/InvokeAI/issues/10728#issuecomment-8171010770)
+supplied the 29 plans for the [Linux RTX 5090](https://github.com/invoke-ai/InvokeAI/issues/10728#issuecomment-8268523003)
+and [Windows RTX 5090](https://github.com/invoke-ai/InvokeAI/issues/10728#issuecomment-8198529003) follow-ups.
+Matching the stage, execution order and ordered tiles across reports, 28 plans qualified on both seeds
+on all three systems. These are two alternatives for each of 13 LTX-2.5 cases and one Z-Image context
+refiner Q/K/V case with 512 rows. The ordinary `ltx-9-video-text-cross` plan won only four of six pairs
+on Linux RTX 5090 with seed 10728, below the five-win threshold. Its perturbed variant is a separate case.
+
+Both RTX 5090 systems matched protected PyTorch in all 144 bias-control chunks per seed with fused
+multiply-add and with bias omitted. Separate multiply and add differed in 118 chunks on seed 0 and 131
+on seed 10728 on each system. These synthetic results identify candidates for checkpoint validation.
+None of these 14 cases is enabled by the desktop release table.
+
+Check execution order in the real model trace before counting candidates. Five of the 13 LTX-2.5
+cases assume ordinary Q/K/V cross-attention order. Invoke builds LTX-2.5 with the perturbed attention
+processor, which calls V/Q/K for a full cross-attention projection even on an unperturbed pass.
+Timings for one order cannot qualify the other.
+
 ### RTX 50-series Z-Image checkpoint benchmark
 
 The benchmark compares the profiles chosen by the release selector with protected PyTorch on the same
@@ -246,8 +264,8 @@ timing checks on two synthetic seeds on all three stacks below.
 The three rows represent three of the 27 supported GPU model and software combinations. The common
 SM 12.0 instruction set and the same six passing plans across these combinations support extrapolating
 the plans to the remaining 24 combinations. Of those, 21 cover seven desktop models with no measurements
-and three cover measured models on a different OS or driver. Real-checkpoint timings for these plans apply
-only to the Linux RTX 5080 workloads measured below.
+and three cover measured models on a different OS or driver. The checkpoint timings below apply only
+to the two tested Linux configurations. The Windows RTX 5090 evidence for these plans is synthetic.
 
 The benchmark and release selector require a [listed desktop GeForce RTX 50-series model](/configuration/optimization/nvfp4-compute/#native-eligibility),
 one of the three exact OS, driver and Triton stacks in the table, CUDA 13.0, PyTorch `2.14.1+cu130` at commit
@@ -283,13 +301,28 @@ peak allocated and reserved GPU memory. `first_resident_denoise` measures the fi
 process with shared caches. Times cover resident denoising and exclude checkpoint loading, text encoding,
 VAE decoding and the rest of generation.
 
-The earlier benchmark with the same six plans in a temporary profile table exercised all six on a Linux
-RTX 5080 using real checkpoint weights and synthetic conditioning. All eight predictions and final latents
-matched protected PyTorch bit for bit, with zero fallbacks or decoded projections and equal warm peak
-allocated and reserved VRAM. Over three alternating warm pairs per comparison, median paired denoising time
-fell 6.98% for calibrated NVFP4 at 1024×1024, 3.06% for BF16 converted to NVFP4 at 1024×1024, and 1.87% for
-the converted groups at 2048×2048. The single-only comparison fell 0.86%. The RTX 5090 results above cover
-synthetic projections. [Linux RTX 5080 checkpoint report](https://github.com/invoke-ai/InvokeAI/issues/10728#issuecomment-8243410702)
+The [Linux RTX 5080 report](https://github.com/invoke-ai/InvokeAI/issues/10728#issuecomment-8243410702)
+at `e0e608b394` and [Linux RTX 5090 report](https://github.com/invoke-ai/InvokeAI/issues/10728#issuecomment-8268522715)
+at `225d529e1b` exercised the same six plans using temporary profile tables, real checkpoint weights
+and synthetic conditioning. Both runs preceded automatic desktop selection. All eight step predictions
+and the final latent matched protected PyTorch bit for bit. Dispatch traces showed zero fallbacks and
+zero decoded projections. Peak allocated and reserved VRAM matched between arms in every warm pair.
+
+The table gives the reduction in warm denoising time from the median of the paired time ratios.
+Wins count pairs in which Triton finished first. The 2048×2048 single-only diagnostic isolates the
+feed-forward input projection that the grouped run handles as a pair.
+
+| Z-Image Turbo workload | Linux RTX 5080 | Linux RTX 5090 |
+| --- | ---: | ---: |
+| Calibrated NVFP4, 1024×1024 | 6.98% faster (3/3) | 10.86% faster (3/3) |
+| BF16 converted to NVFP4, 1024×1024 | 3.06% faster (3/3) | 4.48% faster (3/3) |
+| Converted, 2048×2048 grouped | 1.87% faster (3/3) | 0.59% slower (1/3) |
+| Converted, 2048×2048 single-only | 0.86% faster (3/3) | 0.76% faster (2/3) |
+
+In an eight-pair repeat on the RTX 5090, grouped 2048×2048 denoising was 3.14% faster (6/8 wins).
+The single-only comparison was 0.51% faster (4/8), with no consistent advantage. Baseline times varied
+from 10.8 to 12.3 seconds and the GPU reported a software power cap for most of the repeat. The cause of
+the variation is unresolved. Keep the two runs separate when interpreting the smaller 2048×2048 gains.
 
 ## Preliminary synthetic results
 
