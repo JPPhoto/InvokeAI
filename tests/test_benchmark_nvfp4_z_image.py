@@ -14,6 +14,7 @@ from invokeai.backend.quantization import nvfp4_tuning as tuning
 from invokeai.backend.quantization.nvfp4_capability import _CapabilityKey
 from invokeai.backend.quantization.nvfp4_tuning import ProjectionShape, StackFingerprint
 from scripts import benchmark_nvfp4_z_image as benchmark
+from scripts.nvfp4_rtx50_profiles import STAGES
 
 _GROUP = "z-image-2048-joint-text512-w1-w3"
 _IMAGE = "z-image-2048-image-refiner-w1-w3"
@@ -21,9 +22,15 @@ _SINGLE = "z-image-2048-joint-text512-ff-in"
 
 
 def _row(stage, route, calls):
-    counts = {"reference_hits": calls}
+    chunks = [ceil(shape.rows / shape.chunk_rows) for shape in stage[1]]
+    counts = {
+        "reference_hits": calls,
+        "scale_checks": calls,
+        "status_reads": calls,
+        "fused_pack_calls": calls * chunks[0],
+        "reference_matmul_launches": calls * sum(chunks),
+    }
     if route == "triton":
-        chunks = [ceil(shape.rows / shape.chunk_rows) for shape in stage[1]]
         counts = {
             "triton_hits": calls,
             "triton_shape_hits": calls,
@@ -61,7 +68,7 @@ def _report(stages):
     ],
 )
 def test_dispatch_requires_the_expected_published_routes(fault):
-    stage = benchmark.STAGES[_GROUP]
+    stage = STAGES[_GROUP]
     hit = _row(stage, "triton", 16)
     report = _report([hit])
     expected = {_GROUP: 16}
@@ -86,7 +93,23 @@ def test_dispatch_requires_the_expected_published_routes(fault):
     else:
         hit["resident"] = (False, True)
     with pytest.raises(RuntimeError, match="candidate"):
-        benchmark._validate_dispatch(report, "candidate", expected)
+        benchmark.validate_dispatch(report, "candidate", expected)
+
+
+def test_context_candidate_preserves_joint_hits_and_matches_ungrouped_reference():
+    name = "z-image-context-refiner-text512-qkv"
+    shape = ProjectionShape(512, 3840, 3840, 512, False, False)
+    joint = _row(STAGES[_GROUP], "triton", 8)
+    context = _row(("group", (shape,) * 3, ()), "triton", 16)
+    expected = {_GROUP: 8, name: 16}
+    dispatch, logical = benchmark.validate_dispatch(_report([joint, context]), "candidate", expected)
+    assert {case: row["calls"] for case, row in dispatch["cases"].items()} == expected
+    ungrouped = _row(("single", (shape,), ()), "reference_fused", 48)
+    _, baseline = benchmark.validate_dispatch(_report([joint, ungrouped]), "baseline", {_GROUP: 8})
+    assert logical == baseline
+    ungrouped["counts"]["reference_matmul_launches"] -= 1
+    with pytest.raises(RuntimeError, match="incomplete protected PyTorch"):
+        benchmark.validate_dispatch(_report([joint, ungrouped]), "baseline", {_GROUP: 8})
 
 
 @pytest.mark.parametrize(
@@ -96,11 +119,11 @@ def test_dispatch_requires_the_expected_published_routes(fault):
 )
 def test_parity_checks_every_prediction_and_final_latent(index, value, message):
     baseline = tuple(torch.zeros(2, dtype=torch.bfloat16) for _ in range(9))
-    reference = benchmark._check_outputs(baseline, None, "baseline")
+    reference = benchmark.check_outputs(baseline, None, "baseline")
     candidate = list(baseline)
     candidate[index] = torch.full_like(candidate[index], value)
     with pytest.raises(RuntimeError, match=message):
-        benchmark._check_outputs(tuple(candidate), reference, "candidate")
+        benchmark.check_outputs(tuple(candidate), reference, "candidate")
 
 
 @pytest.mark.parametrize(

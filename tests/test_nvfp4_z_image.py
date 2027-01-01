@@ -87,7 +87,10 @@ def test_refuses_other_quantization_formats_before_loading(checkpoint_factory, s
         pytest.fail("A refused checkpoint became resident")
 
 
-def test_refuses_calibrated_2048_before_constructing_the_model_cache(checkpoint_factory, monkeypatch):
+@pytest.mark.parametrize("size, dense_only, match", [(2048, False, "--size 1024"), (1024, True, "dense BF16")])
+def test_refuses_incompatible_calibration_before_constructing_the_model_cache(
+    checkpoint_factory, monkeypatch, size, dense_only, match
+):
     path = checkpoint_factory("comfy")
 
     def forbidden(*args, **kwargs):
@@ -95,7 +98,7 @@ def test_refuses_calibrated_2048_before_constructing_the_model_cache(checkpoint_
 
     monkeypatch.setattr(ModelCache, "__init__", forbidden)
     monkeypatch.setattr(z_image.ZImageCheckpointModel, "load_model", forbidden)
-    with pytest.raises(ValueError, match="--size 1024"), resident_transformer(path, CPU, size=2048):
+    with pytest.raises(ValueError, match=match), resident_transformer(path, CPU, size=size, dense_only=dense_only):
         pytest.fail("The incompatible checkpoint became resident")
 
 

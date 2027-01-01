@@ -2,33 +2,29 @@
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from itertools import chain, pairwise
-from logging import getLogger
+from itertools import pairwise
 from pathlib import Path
 
 import torch
 from safetensors import safe_open
 
 from invokeai.app.invocations.constants import LATENT_SCALE_FACTOR
-from invokeai.app.services.config import InvokeAIAppConfig
 from invokeai.backend.model_manager.configs.default_settings import MainModelDefaultSettings
 from invokeai.backend.model_manager.configs.factory import ModelConfigFactory
 from invokeai.backend.model_manager.configs.main import Main_Checkpoint_ZImage_Config
-from invokeai.backend.model_manager.load.model_cache.model_cache import ModelCache
 from invokeai.backend.model_manager.load.model_loaders.z_image import (
     ZImageCheckpointModel,
     _select_z_image_transformer_weights,
 )
-from invokeai.backend.model_manager.taxonomy import SubModelType, ZImageVariantType
+from invokeai.backend.model_manager.taxonomy import ZImageVariantType
 from invokeai.backend.quantization.nvfp4 import (
     INPUT_SCALE_SUFFIXES,
     WEIGHT_SCALE_2_SUFFIX,
-    NVFP4Linear,
     is_modelopt_nvfp4,
 )
 from invokeai.backend.rectified_flow.schedule_shift import time_shift
-from invokeai.backend.util.devices import TorchDevice
 from invokeai.backend.util.fp8 import get_model_compute_dtype
+from scripts.nvfp4_resident import resident_nvfp4
 
 DENOISE_STEPS = 8
 
@@ -70,50 +66,17 @@ def _checkpoint_config(path: Path) -> tuple[Main_Checkpoint_ZImage_Config, bool]
 
 @contextmanager
 def resident_transformer(
-    checkpoint: Path, device: torch.device, *, size: int
+    checkpoint: Path, device: torch.device, *, size: int, dense_only: bool = False
 ) -> Iterator[tuple[torch.nn.Module, bool]]:
     """Lock the packed transformer on a qualified device for the full measurement."""
     checkpoint = checkpoint.resolve()
     model_config, calibrated = _checkpoint_config(checkpoint)
+    if calibrated and dense_only:
+        raise ValueError("Expected a dense BF16 Z-Image Turbo checkpoint")
     if calibrated and size != 1024:
         raise ValueError("Calibrated Z-Image checkpoints require --size 1024")
-    device = TorchDevice.normalize(device)
-    previous_device = TorchDevice.get_session_device()
-    app_config = InvokeAIAppConfig(device=str(device), precision="bfloat16", models_dir=checkpoint.parent)
-    TorchDevice.set_session_device(device)
-    try:
-        cache = ModelCache(
-            execution_device_working_mem_gb=app_config.device_working_mem_gb,
-            enable_partial_loading=False,
-            keep_ram_copy_of_weights=False,
-            execution_device=device,
-            shared_cpu_weights=None,
-        )
-        try:
-            with (
-                ZImageCheckpointModel(app_config, getLogger(__name__), cache)
-                .load_model(model_config, SubModelType.Transformer)
-                .model_on_device() as (_, model)
-            ):
-                if not isinstance(model, torch.nn.Module) or any(
-                    tensor.device != device for tensor in chain(model.parameters(), model.buffers())
-                ):
-                    raise RuntimeError("Expected all transformer weights resident on the measured device")
-                packed = [module for module in model.modules() if isinstance(module, NVFP4Linear)]
-                if not packed or any(
-                    (getattr(module, "input_scale", None) is not None) != calibrated for module in packed
-                ):
-                    raise RuntimeError("Loaded transformer did not preserve the expected packed NVFP4 calibration mode")
-                if any(getattr(module, "_patches_and_weights", ()) for module in model.modules()):
-                    raise RuntimeError("Expected an unpatched transformer")
-                yield model, calibrated
-        finally:
-            cache.shutdown()
-    finally:
-        if previous_device is None:
-            TorchDevice.clear_session_device()
-        else:
-            TorchDevice.set_session_device(previous_device)
+    with resident_nvfp4(ZImageCheckpointModel, model_config, device, calibrated=calibrated) as model:
+        yield model, calibrated
 
 
 def make_denoiser(

@@ -1,7 +1,7 @@
 ---
 title: Qualify Triton NVFP4
 description: Compare the experimental Triton native NVFP4 strategy with the protected PyTorch strategy.
-lastUpdated: 2026-12-31
+lastUpdated: 2027-01-01
 ---
 
 Run GPU qualification from the repository root on the exact Blackwell device and software stack you want to
@@ -241,10 +241,58 @@ multiply-add and with bias omitted. Separate multiply and add differed in 118 ch
 on seed 10728 on each system. These synthetic results identify candidates for checkpoint validation.
 None of these 14 cases is enabled by the desktop release table.
 
-Check execution order in the real model trace before counting candidates. Five of the 13 LTX-2.5
-cases assume ordinary Q/K/V cross-attention order. Invoke builds LTX-2.5 with the perturbed attention
-processor, which calls V/Q/K for a full cross-attention projection even on an unperturbed pass.
-Timings for one order cannot qualify the other.
+### Test nine RTX 50-series candidates on real checkpoints
+
+From the repository root, use your existing Linux or Windows InvokeAI environment with exactly one
+GPU visible to CUDA. Before loading weights, the runner checks the [desktop release stack](#rtx-50-series-z-image-checkpoint-benchmark),
+all six shipped profiles and live native NVFP4 support. Supply either or both original dense BF16
+`.safetensors` files. Verify their source and keep `dev` as a separate word in the LTX-2.5 filename.
+The runner converts one transformer at a time to dynamic NVFP4. Partial loading is disabled, so the
+whole transformer and its working memory must fit in VRAM. LTX may exceed 16 GB.
+
+For a dispatch smoke test, run one LTX step and one warm pair on a single case.
+
+```sh
+python -m scripts.benchmark_nvfp4_rtx50 --ltx-checkpoint "ltx-2.5-22b-dev_diffusion_model_bf16.safetensors" --case ltx-9-audio-ff-in --steps 1 --pairs 1 --output smoke.zip
+```
+
+The full combined run takes 25 denoising passes per workload, including warmups and traces, or 100
+in total with both checkpoints. Use a fresh output basename in an existing directory for every run.
+
+```sh
+python -m scripts.benchmark_nvfp4_rtx50 --ltx-checkpoint "ltx-2.5-22b-dev_diffusion_model_bf16.safetensors" --z-image-checkpoint "z-image-turbo.safetensors" --output combined.zip
+```
+
+| Workload | Additions to the release selector |
+| --- | --- |
+| LTX-2.5 Dev, 9 frames at 512×320 and 33 frames at 768×512 | Both audio/video cross-attention directions and audio feed-forward input at each length. Also video-to-text cross-attention at 9 frames and grouped audio self-attention at 33. |
+| Z-Image Turbo, 1024×1024 and 2048×2048 | One context refiner Q/K/V case shared by both sizes at 512 caption rows. |
+
+LTX uses seed 42, 24 fps, 1,024 text rows and 30 steps with four guidance passes each. Z-Image uses
+seed 10728 and eight Euler steps regardless of `--steps`. Both use synthetic conditioning. The LTX
+processor runs full cross-attention in V/Q/K order even on an unperturbed pass. Five ordinary Q/K/V
+cases that passed the synthetic screen serve only as negative controls. When adding plans, the runner
+checks that neither these five nor `ltx-9-video-text-cross`, which failed the screen, can be selected.
+
+- `--mode combined` (default) tests matching additions together. `--mode individual` isolates each one.
+  Repeat `--case` to select a subset in either mode. Use `--help` for names and `--alternate` for the
+  other screened tile plan per case.
+- `--mode noise` pairs the release selector with itself to measure timing variation.
+- `--mode control` expects no candidate calls at 17 frames or at 480 and 513 Z-Image tokens. Only the
+  481-token control pads to 512 rows and should select the context group.
+
+By default, eight alternating warm pairs compare the release selector with the same selector plus
+temporary plans. Repeat in a fresh process with a held-out seed and reversed starting order, for example
+`--seed 19173 --reverse`. Protected PyTorch supplies the numerical reference. Timings cover resident denoising only.
+First calls share process caches. Outside each timer the runner checks bitwise equality of both LTX final
+latents or all eight Z-Image step predictions and the final latent. Separate warmed traces check LTX
+video and audio predictions per guidance pass, expected dispatch and launch counts, and zero fallback
+or decoded work.
+
+The full command saves each completed workload as JSON in `combined.reports/` and bundles reports in
+`combined.zip`. Both paths must be unused. Check `summary.json` for the stack, load costs, skipped cases
+and any failure before comparing paired ratios, wins and memory peaks. See
+[Qualify a production profile](#qualify-a-production-profile) for the additional release checks.
 
 ### RTX 50-series Z-Image checkpoint benchmark
 

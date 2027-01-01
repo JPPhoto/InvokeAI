@@ -13,11 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
-import time
-from collections import Counter
-from collections.abc import Callable
 from contextlib import nullcontext
-from math import ceil
 from pathlib import Path
 from statistics import median
 from unittest.mock import patch
@@ -25,13 +21,12 @@ from unittest.mock import patch
 import torch
 
 from invokeai.backend.quantization import nvfp4_matmul, nvfp4_tuning
-from invokeai.backend.quantization.nvfp4_health import matmul_health
-from invokeai.backend.quantization.nvfp4_tuning import ProjectionShape, Stage
-from scripts.nvfp4_rtx50_profiles import STAGES, require_stack
+from scripts.nvfp4_rtx50_candidates import validate_dispatch
+from scripts.nvfp4_rtx50_measure import Denoise, check_outputs, measure
+from scripts.nvfp4_rtx50_profiles import require_stack
 from scripts.nvfp4_z_image import DENOISE_STEPS, make_denoiser, resident_transformer
 from scripts.trace_nvfp4 import trace_nvfp4
 
-_Denoise = Callable[[], tuple[torch.Tensor, ...]]
 _BASELINE = "baseline"
 _GROUPED = "candidate"
 _SINGLE = "single_only"
@@ -55,103 +50,7 @@ def _workload(
     }
 
 
-def _check_outputs(
-    outputs: tuple[torch.Tensor, ...], reference: tuple[torch.Tensor, ...] | None, arm: str
-) -> tuple[torch.Tensor, ...]:
-    if len(outputs) != DENOISE_STEPS + 1:
-        raise RuntimeError(f"{arm} did not return each denoising prediction and the final latent")
-    actual = tuple(tensor.cpu().contiguous() for tensor in outputs)
-    for index, tensor in enumerate(actual):
-        label = f"denoising step {index + 1}" if index < DENOISE_STEPS else "final latent"
-        if not tensor.numel() or not torch.isfinite(tensor).all():
-            raise RuntimeError(f"{arm} produced an empty or non-finite tensor at {label}")
-        if reference is not None:
-            expected = reference[index]
-            if (
-                tensor.dtype != expected.dtype
-                or tensor.shape != expected.shape
-                or not torch.equal(tensor.reshape(-1).view(torch.uint8), expected.reshape(-1).view(torch.uint8))
-            ):
-                raise RuntimeError(f"{arm} was not bitwise equal to baseline at {label}")
-    return actual if reference is None else reference
-
-
-def _measure(forward: _Denoise, device: torch.device, arm: str) -> tuple[tuple[torch.Tensor, ...], dict]:
-    torch.cuda.synchronize(device)
-    torch.cuda.reset_peak_memory_stats(device)
-    allocated = torch.cuda.memory_allocated(device)
-    reserved = torch.cuda.memory_reserved(device)
-    before = Counter(matmul_health.fallback_counts())
-    started = time.perf_counter()
-    outputs = forward()
-    torch.cuda.synchronize(device)
-    seconds = time.perf_counter() - started
-    fallbacks = dict(Counter(matmul_health.fallback_counts()) - before)
-    if fallbacks:
-        raise RuntimeError(f"{arm} recorded NVFP4 fallback during denoising: {fallbacks}")
-    return outputs, {
-        "wall_seconds": seconds,
-        "allocated_before_bytes": allocated,
-        "reserved_before_bytes": reserved,
-        "peak_allocated_bytes": torch.cuda.max_memory_allocated(device),
-        "peak_reserved_bytes": torch.cuda.max_memory_reserved(device),
-        "health_fallback_counts": fallbacks,
-    }
-
-
-def _validate_dispatch(report: dict, arm: str, expected: dict[str, int]) -> tuple[dict, Counter[ProjectionShape]]:
-    if report["health_fallback_counts"]:
-        raise RuntimeError(f"{arm} recorded NVFP4 fallback in the trace: {report['health_fallback_counts']}")
-    if not report["native_projections"] or report["decoded_projections"]:
-        raise RuntimeError(f"{arm} did not keep all traced NVFP4 projections native")
-
-    wanted = Counter({STAGES[name]: hits for name, hits in expected.items()})
-    published: Counter[Stage] = Counter()
-    logical: Counter[ProjectionShape] = Counter()
-    routes = []
-    for row in report["stages"]:
-        stage, resident, route, calls, counts = (row[key] for key in ("stage", "resident", "route", "calls", "counts"))
-        # Unmatched shape lookups are normal for nontarget layers. Dispatch misses are not.
-        if (
-            not all(resident)
-            or route not in {"reference_eager", "reference_fused", "triton"}
-            or any(
-                counts.get(key) for key in ("triton_misses", "triton_retries", "reference_misses", "reference_retries")
-            )
-            or any(key.startswith("fallback:") for key in counts)
-        ):
-            raise RuntimeError(f"{arm} recorded an incomplete or nonresident NVFP4 dispatch: {row}")
-        if route == "triton":
-            if stage not in wanted:
-                raise RuntimeError(f"{arm} published an unexpected Triton stage: {stage}")
-            chunks = [ceil(shape.rows / shape.chunk_rows) for shape in stage[1]]
-            if (
-                counts.get("triton_hits") != calls
-                or counts.get("triton_shape_hits") != calls
-                or counts.get("scale_checks") != calls
-                or counts.get("status_reads") != calls
-                or counts.get("guarded_pack_launches") != calls * chunks[0]
-                or counts.get("triton_matmul_launches") != calls * sum(chunks)
-            ):
-                raise RuntimeError(f"{arm} traced incomplete guarded Triton work: {row}")
-            published[stage] += calls
-        for shape in stage[1]:
-            logical[shape._replace(chunk_rows=0)] += calls
-        routes.append({key: row[key] for key in ("stage", "resident", "route", "calls", "counts")})
-
-    if any(hits <= 0 for hits in wanted.values()) or published != wanted:
-        observed = {name: published[STAGES[name]] for name in expected}
-        raise RuntimeError(f"{arm} published unexpected Triton dispatches. Expected {expected}, observed {observed}")
-    return {
-        "native_projections": report["native_projections"],
-        "decoded_projections": report["decoded_projections"],
-        "health_fallback_counts": report["health_fallback_counts"],
-        "cases": {name: {"stage": STAGES[name], "calls": published[STAGES[name]]} for name in expected},
-        "routes": routes,
-    }, logical
-
-
-def _compare(forward: _Denoise, device: torch.device, plans: dict[str, dict[str, int]], pairs: int) -> dict:
+def _compare(forward: Denoise, device: torch.device, plans: dict[str, dict[str, int]], pairs: int) -> dict:
     reference = None
 
     def scope(arm):
@@ -169,8 +68,8 @@ def _compare(forward: _Denoise, device: torch.device, plans: dict[str, dict[str,
         nonlocal reference
         print(f"{phase} for {arm}", flush=True)
         with scope(arm):
-            outputs, timing = _measure(forward, device, arm)
-        reference = _check_outputs(outputs, reference, arm)
+            outputs, timing = measure(forward, device, arm)
+        reference = check_outputs(outputs, reference, arm)
         return timing
 
     arms = (_BASELINE, *plans)
@@ -193,9 +92,9 @@ def _compare(forward: _Denoise, device: torch.device, plans: dict[str, dict[str,
         print(f"Tracing {arm} dispatch", flush=True)
         with scope(arm), trace_nvfp4(device) as trace:
             outputs = forward()
-        _check_outputs(outputs, reference, arm)
+        check_outputs(outputs, reference, arm)
         del outputs
-        dispatch[arm], logical = _validate_dispatch(trace.report(), arm, plans.get(arm, {}))
+        dispatch[arm], logical = validate_dispatch(trace.report(), arm, plans.get(arm, {}))
         if baseline_logical is None:
             baseline_logical = logical
         elif logical != baseline_logical:
