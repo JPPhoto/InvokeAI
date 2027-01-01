@@ -50,7 +50,11 @@ def _jobs(args: argparse.Namespace, skipped: dict[str, str]) -> dict[str, list[_
             if not name.startswith(family + "-"):
                 continue
             if not checkpoint:
-                skipped[name] = "no checkpoint supplied"
+                skipped[name] = (
+                    "no checkpoint supplied for workload exercising this installed plan"
+                    if args.mode == "selector"
+                    else "no checkpoint supplied"
+                )
             elif args.case and name not in args.case:
                 skipped[name] = "excluded by --case"
             else:
@@ -115,6 +119,7 @@ def _run_job(
         pairs=args.pairs,
         alternate=args.alternate,
         reverse=args.reverse,
+        selector=args.mode == "selector",
         capture=capture,
     )
     return {**metadata, **config, **result}
@@ -169,24 +174,25 @@ def _parse_args(argv: list[str] | None) -> tuple[argparse.Namespace, Path]:
     parser.add_argument("--ltx-checkpoint", type=Path, help="Original LTX-2.5 Dev BF16 transformer")
     parser.add_argument("--z-image-checkpoint", type=Path, help="Original Z-Image Turbo BF16 transformer")
     parser.add_argument("--output", required=True, type=Path, help="New ZIP file in an existing directory")
-    parser.add_argument("--pairs", type=int, default=8, help="Warm pairs per comparison (default 8)")
+    parser.add_argument("--pairs", type=int, default=8, help="Warm pairs or four-arm selector blocks (default 8)")
     parser.add_argument("--steps", type=int, default=30, help="LTX denoise steps (default 30, use 1 for smoke)")
     parser.add_argument("--seed", type=int, help="Override LTX seed 42 and Z-Image seed 10728")
     parser.add_argument("--alternate", action="store_true", help="Use each candidate's other screened tile vector")
-    parser.add_argument("--reverse", action="store_true", help="Time the candidate first in the first warm pair")
+    parser.add_argument("--reverse", action="store_true", help="Reverse the order within every warm pair or block")
     parser.add_argument("--case", choices=CANDIDATES, action="append", help="Restrict combined or individual cases")
     parser.add_argument(
         "--mode",
-        choices=("combined", "individual", "noise", "control"),
+        choices=("combined", "individual", "noise", "control", "selector"),
         default="combined",
-        help="Compare matching candidates together, one at a time, shipping against itself, or nearby shapes",
+        help="Compare matching candidates together, one at a time, shipping against itself, nearby shapes, "
+        "or four arms that isolate selector and profile changes",
     )
     args = parser.parse_args(argv)
     if args.pairs < 1 or args.steps < 1:
         parser.error("--pairs and --steps must be positive")
     if args.seed is not None and not 0 <= args.seed < 2**32:
         parser.error("--seed must be between 0 and 2**32 - 1")
-    if args.mode in ("noise", "control") and args.case:
+    if args.mode not in ("combined", "individual") and args.case:
         parser.error("--case applies only to combined and individual comparisons")
     if args.mode == "noise" and args.alternate:
         parser.error("--alternate requires candidate plans")
@@ -222,6 +228,8 @@ def main(argv: list[str] | None = None) -> None:
         "completed": [],
         "load": {},
     }
+    if args.mode == "selector":
+        summary["installed_candidate_profiles"] = tuple(CANDIDATES)
     reports.mkdir()
     archive = ZipFile(args.output, "x", ZIP_DEFLATED)
 

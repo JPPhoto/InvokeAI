@@ -294,6 +294,95 @@ The full command saves each completed workload as JSON in `combined.reports/` an
 and any failure before comparing paired ratios, wins and memory peaks. See
 [Qualify a production profile](#qualify-a-production-profile) for the additional release checks.
 
+### Measure indexed selection on desktop RTX 50-series
+
+The release selector indexes fixed single and grouped projection geometry to reuse canonical shape tuples.
+The lookup uses logical rows, input and output widths, projection count, ordered bias flags and calibration
+mode. The index checks the partition when built. The full stage match still includes the exact chunk rows,
+which determine the tail, and uses the ordered tiles from the exact release stack. The index contains only
+profile metadata. Live device admission, tensor and scale checks, first-use validation and protected
+PyTorch fallback still apply on dispatch. Cross-attention uses its existing ordered lookup.
+
+`--mode selector` runs four arms through the same resident denoising workload in one process.
+
+| Report arm | Strategy |
+| --- | --- |
+| `reference` | Protected PyTorch NVFP4 |
+| `baseline` | Original unindexed selector with the six shipped Z-Image profiles |
+| `indexed` | Shipping indexed selector with the same six profiles |
+| `candidate` | Indexed selector with all nine experimental plans installed for the local stack, even with just one checkpoint supplied |
+
+An earlier two-arm benchmark at `c654a06d59` checked the additional plans against the release selector.
+Outputs matched bit for bit, and both arms used the original lookup. On Linux RTX 5090, LTX was 3.52%
+faster at 33 frames (8/8 wins) and 0.57% faster at 9 frames (5/8). Z-Image was 0.42% faster at 1024×1024
+(8/8) and 0.07% faster at 2048×2048 (6/8). On Linux RTX 5080, Z-Image was 0.156% faster at 1024×1024
+(6/8) and 0.0033% slower at 2048×2048 (4/8). Protected PyTorch supplied the parity reference in an unpaired
+warmup, so its relative timing remained unresolved. The four arms measure the lookup change separately
+from those additions. [Linux RTX 5090 report](https://github.com/invoke-ai/InvokeAI/issues/10671#issuecomment-8271618762),
+[Linux RTX 5080 report](https://github.com/invoke-ai/InvokeAI/issues/10671#issuecomment-8275329802).
+
+On Linux, use the existing locked CUDA environment and one visible desktop GPU on an
+[exact release stack](#rtx-50-series-z-image-checkpoint-benchmark). Close other GPU workloads first.
+From the repository root, substitute the paths to your original dense BF16 checkpoints and choose a new
+output basename in an existing directory. Change `CUDA_VISIBLE_DEVICES` if your target GPU has a different
+index. Supply either checkpoint argument for just that model, or both for a combined run.
+
+```sh
+CUDA_VISIBLE_DEVICES=0 uv run --no-sync python -m scripts.benchmark_nvfp4_rtx50 \
+  --mode selector --pairs 8 --steps 30 \
+  --ltx-checkpoint "/path/to/ltx-2.5-22b-dev_diffusion_model_bf16.safetensors" \
+  --z-image-checkpoint "/path/to/z-image-turbo.safetensors" \
+  --output selector.zip
+```
+
+The run preflights native NVFP4 and all six release profiles. It loads and converts one transformer at a
+time to dynamic NVFP4. LTX-2.5 Dev runs 9 frames at 512×320 and 33 frames at 768×512, at 30 steps and
+four guidance passes per step. Z-Image Turbo runs 1024×1024 and 2048×2048, with 512 caption tokens and
+eight Euler steps. `--steps` controls LTX only. These dynamic Z-Image workloads exercise the matching
+dynamic profiles. The calibrated profiles have their own [checkpoint benchmark](#rtx-50-series-z-image-checkpoint-benchmark).
+Both models use synthetic conditioning. The full run performs 44 denoising passes per workload, or 176
+with both models, including first calls, warmups and separate traces. At 11 seconds per pass, typical of the
+earlier 2048×2048 RTX 5090 repeat, that's about eight minutes for that workload alone, plus loading and
+any compilation or tracing overhead. Use local timings for the other workloads. LTX residency can exceed 16 GB.
+
+For a reduced run that exercises both indexed Z-Image arms, use one warm block at each size.
+
+```sh
+CUDA_VISIBLE_DEVICES=0 uv run --no-sync python -m scripts.benchmark_nvfp4_rtx50 \
+  --mode selector --pairs 1 --z-image-checkpoint "/path/to/z-image-turbo.safetensors" \
+  --output selector-smoke.zip
+```
+
+In `warm_blocks`, each of the four arms runs once per block. Every four blocks balance the arm order.
+`--reverse` reverses the order within each block. Use a fresh process and a held-out seed such as
+`--seed 19173 --reverse` to repeat. Use `--mode noise` to estimate timing variation and `--mode control`
+to check nearby shapes. `--alternate` substitutes the other screened tile plan in the experimental arm.
+The nine plans remain benchmark-only.
+
+In `comparisons`, `indexed_to_baseline` measures the lookup change with the same six profiles.
+`candidate_to_indexed` isolates the additional profiles. `candidate_to_baseline` measures the combined
+change. The three `*_to_reference` comparisons show the effect relative to protected PyTorch.
+`median_wall_ratio` is the median of within-block wall-time ratios. `wins` counts blocks in which the
+numerator arm finished first.
+Check individual blocks and memory peaks before interpreting changes close to run-to-run variation.
+`first_resident_denoise` measures each arm's first call with shared process caches. It includes compilation
+when needed. The separate `warmup` and `warm_blocks` results measure resident denoising. The summary
+records load and conversion costs separately. Text encoding, VAE decoding and the rest of generation
+are outside these timings.
+
+Every timed run checks finite, bitwise-equal output against protected PyTorch outside the timer. For LTX
+this covers both final latents. For Z-Image it covers all eight step predictions and the final latent.
+Separate warmed traces check LTX video and audio predictions at every guidance pass, expected stages,
+shapes, tiles and launch counts, use of the intended selector, and zero fallback or decoded work.
+Read `selector_trace` for selector attempts and hits. An index shape hit still needs an exact profile
+for the active stack. LTX workloads can enter the shipping indexed lookup without selecting a Triton plan.
+
+Each completed workload writes JSON in `selector.reports/` and adds it to `selector.zip`. Read
+`summary.json` for the stack, `installed_candidate_profiles`, load metrics, and any failure location.
+`skipped` tracks cases whose checkpoint was omitted. A failed run exits with a nonzero status and leaves
+completed reports available. Use a fresh basename to retry. Share both the ZIP and the tested InvokeAI
+revision when reporting results.
+
 ### RTX 50-series Z-Image checkpoint benchmark
 
 The benchmark compares the profiles chosen by the release selector with protected PyTorch on the same

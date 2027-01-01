@@ -174,6 +174,30 @@ def test_noise_uses_only_shipping_profiles(run):
     assert all(opts["baseline"] and not opts["additions"] for _, opts in run.calls)
 
 
+@pytest.mark.parametrize("checkpoints", ["ltx", "z", "both"])
+def test_selector_measures_all_workloads_supplied_in_one_run(run, checkpoints):
+    families = run.ltx + run.z if checkpoints == "both" else getattr(run, checkpoints)
+    bench.main(run.args + families + ["--mode", "selector", "--reverse", "--steps", "1", "--pairs", "4"])
+    summary = _read(run)
+    expected = ["ltx-9", "ltx-33"] if checkpoints != "z" else []
+    if checkpoints != "ltx":
+        expected += ["z-image-1024-text512", "z-image-2048-text512"]
+    assert summary["planned"] == summary["completed"] == expected
+    assert len(summary["installed_candidate_profiles"]) == 9
+    assert bool(summary["skipped"]) == (checkpoints != "both")
+    assert all("installed plan" in reason for reason in summary["skipped"].values())
+    for config, options in run.calls:
+        assert options["selector"] and options["reverse"] and options["pairs"] == 4
+        assert len(options["additions"]) == (4 if "frames" in config else 1)
+
+
+def test_selector_rejects_partial_candidate_table(run, monkeypatch):
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: pytest.fail("CUDA probe ran"))
+    with pytest.raises(SystemExit):
+        bench.main(run.args + run.ltx + ["--mode", "selector", "--case", _FF])
+    assert not run.output.exists() and not run.reports.exists()
+
+
 def test_control_dispatch_matches_diffusers_caption_padding(run):
     bench.main(run.args + run.ltx + run.z + ["--mode", "control"])
     (clip, ltx), *images = run.calls

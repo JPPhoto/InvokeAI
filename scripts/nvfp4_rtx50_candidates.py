@@ -59,7 +59,12 @@ def candidate_scope(stack: StackFingerprint, names: tuple[str, ...], alternate: 
             raise RuntimeError(f"Candidate {name} would replace an existing profile")
         # Desktop stacks share their shipping tables. Replace only the active stack's mapping.
         profiles[kind] = by_stack | {stack: active | {stage: tiles}}
-    with patch.object(tuning, "_PROFILES", profiles if names else tuning._PROFILES):
+    with (
+        patch.object(tuning, "_PROFILES", profiles if names else tuning._PROFILES),
+        patch.object(
+            tuning, "_PROFILE_INDEX", tuning._build_profile_index(profiles) if names else tuning._PROFILE_INDEX
+        ),
+    ):
         for name in _EXCLUDED:
             if tuning.has_triton_stage(_CASES[name]):
                 raise RuntimeError(f"Unexpected ordinary cross-attention profile: {name}")

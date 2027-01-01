@@ -41,6 +41,7 @@ def desktop(monkeypatch):
     profiles = tuning._release_profiles()
     monkeypatch.setattr(tuning, "_RELEASE_PROFILES", profiles)
     monkeypatch.setattr(tuning, "_PROFILES", profiles)
+    monkeypatch.setattr(tuning, "_PROFILE_INDEX", tuning._build_profile_index(profiles))
     context = _CapabilityKey(
         torch.__version__,
         torch.device("cuda:0"),
@@ -67,10 +68,13 @@ def test_candidates_preserve_shipping_profiles_and_other_gpus_even_on_interrupti
     other = replace(desktop, identity=("NVIDIA GeForce RTX 5080", "other"))
     cases = _cases() | _shared_cases()
     shipping = {stage: _select(desktop, stage) for stage in STAGES.values()}
+    index = tuning._PROFILE_INDEX
     expected = {name: _RTX50_TARGETS[name][int((name in _SECOND) != alternate)] for name in _FIRST + _SECOND}
     assert case_tiles(tuple(expected), alternate) == expected
     with pytest.raises(KeyboardInterrupt):
         with candidate_scope(stack, tuple(expected), alternate):
+            assert tuning._PROFILE_INDEX.source is tuning._PROFILES
+            assert tuning._PROFILE_INDEX is not index
             for name, tiles in expected.items():
                 kind, shapes, order = cases[name]
                 assert _select(desktop, cases[name]) == tiles
@@ -84,11 +88,13 @@ def test_candidates_preserve_shipping_profiles_and_other_gpus_even_on_interrupti
             assert all(_select(desktop, stage) == tiles is not None for stage, tiles in shipping.items())
             raise KeyboardInterrupt
     assert tuning._PROFILES is tuning._RELEASE_PROFILES
+    assert tuning._PROFILE_INDEX is index
     assert all(_select(desktop, cases[name]) is None for name in expected)
     with candidate_scope(stack, (_CROSS,), alternate):
         assert _select(desktop, cases[_CROSS]) == expected[_CROSS]
         assert _select(desktop, cases[_FIRST[0]]) is None
     assert tuning._PROFILES is tuning._RELEASE_PROFILES
+    assert tuning._PROFILE_INDEX is index
 
 
 @pytest.mark.parametrize("name", _EXCLUDED)

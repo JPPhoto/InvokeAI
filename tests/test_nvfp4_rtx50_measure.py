@@ -3,15 +3,18 @@
 import json
 from collections import Counter
 from contextlib import contextmanager
+from itertools import pairwise
 from types import SimpleNamespace
 
 import pytest
 import torch
 
 from invokeai.backend.quantization import nvfp4_matmul, nvfp4_tuning
+from invokeai.backend.quantization.nvfp4_capability import _CapabilityKey
 from invokeai.backend.quantization.nvfp4_health import NVFP4MatmulHealth
 from invokeai.backend.quantization.nvfp4_tuning import ProjectionShape, StackFingerprint
 from scripts import nvfp4_rtx50_measure
+from scripts.nvfp4_rtx50_candidates import CANDIDATES
 from scripts.nvfp4_rtx50_profiles import STAGES
 from tests.test_benchmark_nvfp4_z_image import _report, _row
 
@@ -204,3 +207,169 @@ def test_matching_trace_or_final_latent_cannot_hide_a_failed_run(run, fault, mes
     compare, _ = run
     with pytest.raises(RuntimeError, match=message):
         compare(fault=fault, z_image=fault == "prediction")
+
+
+@pytest.fixture
+def selector_run(monkeypatch):
+    device = torch.device("cuda:0")
+    monkeypatch.setattr(torch.cuda, "_lazy_init", lambda: pytest.fail("CUDA initialization"))
+    context = _CapabilityKey(
+        _STACK.torch_build,
+        device,
+        torch.bfloat16,
+        "single-device default stream",
+        _STACK.cuda,
+        (_STACK.gpu, "test"),
+        _STACK.capability,
+        _STACK.driver,
+    )
+    monkeypatch.setattr(nvfp4_tuning, "stack_fingerprint", lambda context: _STACK)
+    profiles = {"single": {_STACK: {}}, "group": {_STACK: {STAGES[_JOINT]: ((128, 128, 128, 4, 3),) * 2}}}
+    index = nvfp4_tuning._build_profile_index(profiles)
+    monkeypatch.setattr(nvfp4_tuning, "_PROFILES", profiles)
+    monkeypatch.setattr(nvfp4_tuning, "_PROFILE_INDEX", index)
+    live = nvfp4_matmul._select_triton_stage
+    unindexed = nvfp4_matmul._select_triton_stage_unindexed
+    timed = []
+    stages = None
+    trace_count = 0
+
+    @contextmanager
+    def trace(device):
+        nonlocal stages, trace_count
+        stages = []
+        trace_count += 1
+        try:
+            yield SimpleNamespace(report=lambda rows=stages: _report(rows))
+        finally:
+            stages = None
+
+    monkeypatch.setattr(nvfp4_rtx50_measure, "trace_nvfp4", trace)
+
+    def run(*, z_image=True, reverse=False, fault=None):
+        workload = (STAGES[_JOINT], _CONTEXT_STAGE) if z_image else (_STAGE,)
+        current = live
+        if fault == "bypass-index":
+            current = unindexed
+        elif fault in ("tiles", "extra-index"):
+
+            def current(projection):
+                if fault == "extra-index":
+                    nvfp4_matmul._indexed_triton_shapes(projection)
+                result = live(projection)
+                if fault == "tiles" and result is not None:
+                    return result._replace(tiles=result.tiles[::-1] + result.tiles[:1])
+                return result
+
+        monkeypatch.setattr(nvfp4_matmul, "_select_triton_stage", current)
+        if fault == "stale-candidate-index":
+            real_scope = nvfp4_rtx50_measure.candidate_scope
+
+            @contextmanager
+            def stale_scope(*args):
+                with real_scope(*args), monkeypatch.context() as patches:
+                    patches.setattr(nvfp4_tuning, "_PROFILE_INDEX", index)
+                    yield
+
+            monkeypatch.setattr(nvfp4_rtx50_measure, "candidate_scope", stale_scope)
+
+        def measure(forward, device, arm):
+            assert stages is None
+            assert nvfp4_matmul._select_triton_stage is (unindexed if arm == "baseline" else current)
+            assert (profile_index := nvfp4_tuning._PROFILE_INDEX).source is nvfp4_tuning._PROFILES or fault
+            assert (profile_index is index) == (arm != "candidate" or fault == "stale-candidate-index")
+            assert nvfp4_matmul._force_reference.get() == (arm == "reference")
+            seconds = {"reference": 8, "baseline": 6, "indexed": 4, "candidate": 2}[arm]
+            timed.append(arm)
+            return forward(), {"wall_seconds": seconds}
+
+        monkeypatch.setattr(nvfp4_rtx50_measure, "measure", measure)
+
+        def forward():
+            for stage in workload:
+                shapes = stage[1]
+                row = shapes[0]
+                x = torch.empty((row.rows, row.k), device="meta")
+                w = torch.empty((row.n, row.k // 2), device="meta")
+                operands = tuple((w, None, None, w[0] if shape.bias else None) for shape in shapes)
+                projection = nvfp4_matmul._Projection(x, operands, context, None)
+                route = "reference_fused"
+                misses = 0
+                if not nvfp4_matmul._force_reference.get() and not (fault == "no-calls" and trace_count in (2, 3)):
+                    if fault == "extra-select" and stages is not None and trace_count == 3:
+                        nvfp4_matmul._select_triton_stage(projection)
+                    if nvfp4_matmul._select_triton_stage(projection) is not None:
+                        route = "triton"
+                    else:
+                        misses = 1
+                if stages is not None:
+                    observed = _row(stage, route, 1)
+                    if misses:
+                        observed["counts"]["triton_shape_misses"] = misses
+                    if fault == "dispatch" and trace_count == 3:
+                        observed["route"] = "reference_eager"
+                        observed["counts"]["eager_pack_calls"] = observed["counts"].pop("fused_pack_calls")
+                    stages.append(observed)
+            return tuple(torch.zeros(1) for _ in range(9))
+
+        try:
+            return nvfp4_rtx50_measure.compare(
+                forward,
+                device,
+                _STACK,
+                baseline={_JOINT: 1} if z_image else {},
+                additions={_CONTEXT if z_image else _AUDIO: 1},
+                pairs=4,
+                alternate=False,
+                reverse=reverse,
+                selector=True,
+            )
+        finally:
+            assert nvfp4_matmul._select_triton_stage is current
+            assert nvfp4_tuning._PROFILES is profiles and nvfp4_tuning._PROFILE_INDEX is index
+            assert not nvfp4_matmul._force_reference.get()
+            assert stages is None
+
+    return run, timed
+
+
+@pytest.mark.parametrize(("z_image", "reverse"), [(True, False), (False, True)], ids=["z-image", "ltx-reverse"])
+def test_selector_times_and_validates_each_arm_in_counterbalanced_blocks(selector_run, z_image, reverse):
+    run, timed = selector_run
+    report = run(z_image=z_image, reverse=reverse)
+    orders = [block["order"] for block in report["warm_blocks"]]
+    arms = ("reference", "baseline", "indexed", "candidate")
+    assert tuple(report["first_resident_denoise"]) == tuple(report["warmup"]) == arms
+    assert tuple(timed) == arms * 2 + sum(orders, ())
+    assert orders[0] == (arms[::-1] if reverse else arms)
+    assert all(set(column) == set(arms) for column in zip(*orders, strict=True))
+    assert len({pair for order in orders for pair in pairwise(order)}) == 12
+    comparisons = report["comparisons"]
+    assert comparisons["indexed_to_baseline"] == {"median_wall_ratio": 4 / 6, "wins": 4}
+    assert comparisons["candidate_to_indexed"] == {"median_wall_ratio": 2 / 4, "wins": 4}
+    assert comparisons["candidate_to_baseline"] == {"median_wall_ratio": 2 / 6, "wins": 4}
+    assert [comparisons[f"{arm}_to_reference"]["median_wall_ratio"] for arm in arms[1:]] == [6 / 8, 4 / 8, 2 / 8]
+    counts = report["selector_trace"]
+    assert [counts[arm]["index_calls"] for arm in arms] == ([0, 0, 2, 2] if z_image else [0, 0, 1, 1])
+    assert [counts[arm]["hits"] for arm in arms] == ([0, 1, 1, 2] if z_image else [0, 0, 0, 1])
+    assert [counts[arm]["index_shape_hits"] for arm in arms] == ([0, 0, 1, 2] if z_image else [0, 0, 0, 1])
+    assert set(report["candidate_tiles"]) == set(CANDIDATES)
+
+
+@pytest.mark.parametrize(
+    ("fault", "error"),
+    [
+        ("bypass-index", "indexed used an unexpected NVFP4 selector path"),
+        ("extra-index", "indexed used an unexpected NVFP4 selector path"),
+        ("no-calls", "indexed did not exercise the NVFP4 shape index"),
+        ("extra-select", "indexed selector calls disagreed with the traced NVFP4 dispatch"),
+        ("dispatch", "Indexed and baseline selectors published different NVFP4 dispatch"),
+        ("tiles", "indexed selected different NVFP4 tiles"),
+        ("stale-candidate-index", "candidate used an unexpected NVFP4 selector path"),
+    ],
+)
+def test_selector_rejects_missing_extra_or_different_dispatch_before_warm_timings(selector_run, fault, error):
+    run, timed = selector_run
+    with pytest.raises(RuntimeError, match=error):
+        run(z_image=fault not in ("no-calls", "dispatch"), fault=fault)
+    assert len(timed) == 8
