@@ -14,7 +14,7 @@ from invokeai.backend.quantization.nvfp4_capability import _CapabilityKey
 from invokeai.backend.quantization.nvfp4_health import NVFP4MatmulHealth
 from invokeai.backend.quantization.nvfp4_tuning import ProjectionShape, StackFingerprint
 from scripts import nvfp4_rtx50_measure
-from scripts.nvfp4_rtx50_candidates import CANDIDATES
+from scripts.nvfp4_rtx50_candidates import CANDIDATES, case_tiles
 from scripts.nvfp4_rtx50_profiles import STAGES
 from tests.test_benchmark_nvfp4_z_image import _report, _row
 
@@ -246,8 +246,14 @@ def selector_run(monkeypatch):
 
     monkeypatch.setattr(nvfp4_rtx50_measure, "trace_nvfp4", trace)
 
-    def run(*, z_image=True, reverse=False, fault=None):
+    def run(*, z_image=True, alternate=False, reverse=False, fault=None):
         workload = (STAGES[_JOINT], _CONTEXT_STAGE) if z_image else (_STAGE,)
+        affected_misses = {"extra-miss": (2, 1), "missing-miss": (1, 0), "canceling-misses": (2, 0)}.get(fault)
+        miss_overrides = {}
+        if affected_misses is not None:
+            nontargets = tuple(("single", (_STAGE[1][0]._replace(rows=n, chunk_rows=n),), ()) for n in (7, 8))
+            workload += nontargets
+            miss_overrides = dict(zip(nontargets, affected_misses, strict=True))
         current = live
         if fault == "bypass-index":
             current = unindexed
@@ -262,16 +268,31 @@ def selector_run(monkeypatch):
                 return result
 
         monkeypatch.setattr(nvfp4_matmul, "_select_triton_stage", current)
-        if fault == "stale-candidate-index":
+        if fault in ("stale-candidate-index", "invert-install", "late-invert", "missing-inactive", "shipping-tiles"):
             real_scope = nvfp4_rtx50_measure.candidate_scope
 
             @contextmanager
-            def stale_scope(*args):
-                with real_scope(*args), monkeypatch.context() as patches:
-                    patches.setattr(nvfp4_tuning, "_PROFILE_INDEX", index)
+            def corrupt_scope(stack, names, requested_alternate):
+                invert = fault == "invert-install" or (fault == "late-invert" and trace_count >= 4)
+                with real_scope(stack, names, requested_alternate ^ invert), monkeypatch.context() as patches:
+                    if fault == "stale-candidate-index":
+                        patches.setattr(nvfp4_tuning, "_PROFILE_INDEX", index)
+                    elif fault == "missing-inactive":
+                        del nvfp4_tuning._PROFILES["single"][stack][_STAGE]
+                    elif fault == "shipping-tiles":
+                        nvfp4_tuning._PROFILES["group"][stack][STAGES[_JOINT]] = ((16, 64, 64, 4, 2),) * 2
                     yield
 
-            monkeypatch.setattr(nvfp4_rtx50_measure, "candidate_scope", stale_scope)
+            monkeypatch.setattr(nvfp4_rtx50_measure, "candidate_scope", corrupt_scope)
+        if fault == "shared-selected-tiles":
+            select_tiles = nvfp4_tuning.select_triton_tiles
+
+            def corrupt_selected_tiles(context, kind, shapes, *, order=()):
+                if stages is not None and trace_count == 4 and (kind, shapes, order) == _CONTEXT_STAGE:
+                    return case_tiles((_CONTEXT,), not alternate)[_CONTEXT]
+                return select_tiles(context, kind, shapes, order=order)
+
+            monkeypatch.setattr(nvfp4_tuning, "select_triton_tiles", corrupt_selected_tiles)
 
         def measure(forward, device, arm):
             assert stages is None
@@ -295,13 +316,15 @@ def selector_run(monkeypatch):
                 projection = nvfp4_matmul._Projection(x, operands, context, None)
                 route = "reference_fused"
                 misses = 0
-                if not nvfp4_matmul._force_reference.get() and not (fault == "no-calls" and trace_count in (2, 3)):
+                if not nvfp4_matmul._force_reference.get() and not (fault == "no-calls" and trace_count == 3):
                     if fault == "extra-select" and stages is not None and trace_count == 3:
                         nvfp4_matmul._select_triton_stage(projection)
-                    if nvfp4_matmul._select_triton_stage(projection) is not None:
-                        route = "triton"
-                    else:
-                        misses = 1
+                    calls = miss_overrides.get(stage, 1) if stages is not None and trace_count == 4 else 1
+                    for _ in range(calls):
+                        if nvfp4_matmul._select_triton_stage(projection) is not None:
+                            route = "triton"
+                        else:
+                            misses += 1
                 if stages is not None:
                     observed = _row(stage, route, 1)
                     if misses:
@@ -320,7 +343,7 @@ def selector_run(monkeypatch):
                 baseline={_JOINT: 1} if z_image else {},
                 additions={_CONTEXT if z_image else _AUDIO: 1},
                 pairs=4,
-                alternate=False,
+                alternate=alternate,
                 reverse=reverse,
                 selector=True,
             )
@@ -372,4 +395,27 @@ def test_selector_rejects_missing_extra_or_different_dispatch_before_warm_timing
     run, timed = selector_run
     with pytest.raises(RuntimeError, match=error):
         run(z_image=fault not in ("no-calls", "dispatch"), fault=fault)
+    assert len(timed) == 8
+
+
+@pytest.mark.parametrize("fault", ["invert-install", "missing-inactive", "shipping-tiles", "late-invert"])
+def test_selector_checks_complete_requested_table_on_each_install(selector_run, fault):
+    run, timed = selector_run
+    with pytest.raises(RuntimeError, match="candidate installed NVFP4 plans differ"):
+        run(alternate=True, fault=fault)
+    assert len(timed) == (11 if fault == "late-invert" else 3)
+
+
+def test_selector_rejects_wrong_tiles_even_when_both_selectors_choose_them(selector_run):
+    run, timed = selector_run
+    with pytest.raises(RuntimeError, match="candidate selected unexpected NVFP4 tiles"):
+        run(fault="shared-selected-tiles")
+    assert len(timed) == 8
+
+
+@pytest.mark.parametrize("fault", ["extra-miss", "missing-miss", "canceling-misses"])
+def test_selector_counts_each_rows_lookups_even_when_both_traces_agree(selector_run, fault):
+    run, timed = selector_run
+    with pytest.raises(RuntimeError, match="candidate expected warmed reference_fused counts"):
+        run(fault=fault)
     assert len(timed) == 8

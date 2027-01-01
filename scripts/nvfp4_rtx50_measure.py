@@ -13,10 +13,16 @@ import torch
 
 from invokeai.backend.ltx2.guidance import LTX2Guidance
 from invokeai.backend.quantization import nvfp4_matmul as matmul
-from invokeai.backend.quantization import nvfp4_tuning as tuning
 from invokeai.backend.quantization.nvfp4_health import matmul_health
-from invokeai.backend.quantization.nvfp4_tuning import StackFingerprint
-from scripts.nvfp4_rtx50_candidates import CANDIDATES, candidate_scope, case_tiles, validate_dispatch
+from invokeai.backend.quantization.nvfp4_tuning import StackFingerprint, Stage, StageKind, Tile
+from scripts.nvfp4_rtx50_candidates import (
+    _STAGES,
+    CANDIDATES,
+    candidate_scope,
+    case_tiles,
+    stack_plans,
+    validate_dispatch,
+)
 from scripts.nvfp4_z_image import DENOISE_STEPS
 from scripts.trace_nvfp4 import trace_nvfp4
 
@@ -80,7 +86,7 @@ def measure(forward: Denoise, device: torch.device, arm: str) -> tuple[tuple[tor
 
 
 @contextmanager
-def _trace_selector(arm: str, stack: StackFingerprint) -> Iterator[dict[str, int]]:
+def _trace_selector(arm: str, plans: dict[StageKind, dict[Stage, tuple[Tile, ...]]]) -> Iterator[dict[str, int]]:
     """Compare the live decision with the original selector on the current table, including misses."""
     live = matmul._select_triton_stage
     original = matmul._select_triton_stage_unindexed
@@ -102,13 +108,16 @@ def _trace_selector(arm: str, stack: StackFingerprint) -> Iterator[dict[str, int
         result = live(*projections, **kwargs)
         counts["hits"] += result is not None
         stage = "group" if len(projections[0].operands) > 1 else "single"
-        wants_index = (
-            indexed and len(projections) == 1 and not kwargs.get("order") and stack in tuning._PROFILES.get(stage, {})
-        )
+        order = kwargs.get("order", ())
+        wants_index = indexed and len(projections) == 1 and not order and stage in plans
         if counts["index_calls"] - before != wants_index:
             raise RuntimeError(f"{arm} used an unexpected NVFP4 selector path")
         if indexed and result != original(*projections, **kwargs):
             raise RuntimeError(f"{arm} selected different NVFP4 tiles or geometry from the original selector")
+        if result is not None:
+            key = result.stage, result.shapes, order
+            if result.tiles != plans.get(result.stage, {}).get(key):
+                raise RuntimeError(f"{arm} selected unexpected NVFP4 tiles for {key}")
         return result
 
     with (
@@ -140,6 +149,12 @@ def compare(
         raise ValueError("Expected at least one warm timing pair")
     names = tuple(CANDIDATES if selector else additions)
     tiles = case_tiles(names, alternate)
+    release_plans = stack_plans(stack) if selector else {}
+    candidate_plans = {kind: plans.copy() for kind, plans in release_plans.items()}
+    if selector:
+        for name, vector in tiles.items():
+            stage = _STAGES[name]
+            candidate_plans.setdefault(stage[0], {})[stage] = vector
     labels = _LTX_OUTPUTS if capture else _Z_OUTPUTS
     # A zero-hit control still installs its plans. An empty set measures shipping against itself.
     expected = {
@@ -151,14 +166,21 @@ def compare(
     process = psutil.Process()
     reference = None
 
+    @contextmanager
     def scope(arm):
         if arm == "reference":
-            return matmul.use_nvfp4_reference_strategy()
-        if arm == "baseline" and selector:
-            return patch.object(matmul, "_select_triton_stage", matmul._select_triton_stage_unindexed)
-        if arm == "candidate" and names:
-            return candidate_scope(stack, names, alternate)
-        return nullcontext()
+            active = matmul.use_nvfp4_reference_strategy()
+        elif arm == "baseline" and selector:
+            active = patch.object(matmul, "_select_triton_stage", matmul._select_triton_stage_unindexed)
+        elif arm == "candidate" and names:
+            active = candidate_scope(stack, names, alternate)
+        else:
+            active = nullcontext()
+        plans = candidate_plans if arm == "candidate" else release_plans
+        with active:
+            if selector and stack_plans(stack) != plans:
+                raise RuntimeError(f"{arm} installed NVFP4 plans differ from the expected stack plans")
+            yield plans
 
     def sample(arm, phase):
         nonlocal reference
@@ -176,15 +198,15 @@ def compare(
     for arm, hits in expected.items():
         print(f"Tracing {arm} dispatch", flush=True)
         with (
-            scope(arm),
-            _trace_selector(arm, stack) if selector else nullcontext({}) as selector_counts,
+            scope(arm) as plans,
+            _trace_selector(arm, plans) if selector else nullcontext({}) as selector_counts,
             trace_nvfp4(device) as trace,
             capture() if capture else nullcontext([]) as predictions,
         ):
             outputs = forward()
         check_outputs(outputs, reference, arm, labels)
         del outputs
-        dispatch[arm], logical = validate_dispatch(trace.report(), arm, hits)
+        dispatch[arm], logical = validate_dispatch(trace.report(), arm, hits, selector=selector)
         if selector:
             counts = Counter()
             for row in dispatch[arm]["routes"]:

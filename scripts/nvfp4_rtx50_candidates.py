@@ -7,7 +7,7 @@ from math import ceil
 from unittest.mock import patch
 
 from invokeai.backend.quantization import nvfp4_tuning as tuning
-from invokeai.backend.quantization.nvfp4_tuning import ProjectionShape, StackFingerprint, Stage, Tile
+from invokeai.backend.quantization.nvfp4_tuning import ProjectionShape, StackFingerprint, Stage, StageKind, Tile
 from scripts.benchmark_nvfp4 import _RTX50_TARGETS, _cases, _shared_cases
 from scripts.nvfp4_rtx50_profiles import STAGES
 
@@ -46,6 +46,13 @@ def case_tiles(names: tuple[str, ...], alternate: bool) -> dict[str, tuple[Tile,
     return plans
 
 
+def stack_plans(stack: StackFingerprint) -> dict[StageKind, dict[Stage, tuple[Tile, ...]]]:
+    """Snapshot the active stack's exact plans, including nested entries shared by release stacks."""
+    return {
+        kind: plans.copy() for kind, by_stack in tuning._PROFILES.items() if (plans := by_stack.get(stack)) is not None
+    }
+
+
 @contextmanager
 def candidate_scope(stack: StackFingerprint, names: tuple[str, ...], alternate: bool) -> Iterator[None]:
     """Add exact plans for the admitted stack in a dedicated benchmark process."""
@@ -71,7 +78,9 @@ def candidate_scope(stack: StackFingerprint, names: tuple[str, ...], alternate: 
         yield
 
 
-def validate_dispatch(report: dict, arm: str, expected: dict[str, int]) -> tuple[dict, Counter[ProjectionShape]]:
+def validate_dispatch(
+    report: dict, arm: str, expected: dict[str, int], *, selector: bool = False
+) -> tuple[dict, Counter[ProjectionShape]]:
     if report["health_fallback_counts"]:
         raise RuntimeError(f"{arm} recorded NVFP4 fallback in the trace: {report['health_fallback_counts']}")
     if not report["native_projections"] or report["decoded_projections"]:
@@ -112,8 +121,9 @@ def validate_dispatch(report: dict, arm: str, expected: dict[str, int]) -> tuple
             if route == "reference_eager" and stage[1][0].calibrated:
                 # Static eager packing checks finite input extrema separately from the scale status.
                 warm["host_reads"] += calls
-            # Nontarget layers can miss a shape lookup before taking the reference route.
-            if "triton_shape_misses" in counts:
+            if selector and arm != "reference":
+                warm["triton_shape_misses"] = calls
+            elif not selector and "triton_shape_misses" in counts:
                 warm["triton_shape_misses"] = counts["triton_shape_misses"]
         if counts != warm:
             raise RuntimeError(f"{arm} expected warmed {route} counts {warm}, observed {row}")
